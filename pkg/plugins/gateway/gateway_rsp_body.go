@@ -46,7 +46,7 @@ const (
 	defaultTTFTThreshold = 1
 	// maxStreamBufferSize bounds the trailing partial SSE line carried over between
 	// HandleResponseBody calls, so a malformed or malicious upstream that never emits
-	// a newline cannot grow streamBuffers without bound.
+	// a newline cannot grow the pending line without bound.
 	maxStreamBufferSize = 1024 * 1024 // 1MB
 	// defaultMaxResponseBodySize bounds the per-request buffer that
 	// processLanguageResponse accumulates for a non-streamed response before token
@@ -114,7 +114,19 @@ type TokenUsage struct {
 	TotalTokens      int64
 }
 
-// streamBufferOverflow is stored in streamBuffers (in place of the actual trailing bytes)
+// Process handles one chunk at a time. Keep the unfinished line and running
+// token counts on that stream, even when several streams share a trace ID.
+type sseState struct {
+	tail      []byte
+	usage     TokenUsage
+	seenUsage bool
+}
+
+func (s *sseState) pending() bool {
+	return s.tail != nil || s.seenUsage
+}
+
+// streamBufferOverflow is stored in place of the actual trailing bytes
 // to mark that a request's current SSE line grew past maxStreamBufferSize. It is a
 // zero-length, non-nil slice, which is otherwise never stored (the normal path only stores
 // a tail once len(tail) > 0), so it is unambiguous as a sentinel.
@@ -139,19 +151,53 @@ func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bo
 //
 //nolint:gocyclo // One pass over one chunk: line carry-over and event parsing share its state.
 func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes []byte, endOfStream bool, capture *perfResponseCapture) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
-	var usage TokenUsage
-	seenUsage := false
+	var state sseState
 	if v, ok := streamUsage.Load(bufferKey); ok {
-		if latest, ok := v.(TokenUsage); ok {
-			usage, seenUsage = latest, true
+		state.usage, state.seenUsage = v.(TokenUsage)
+	}
+	if v, ok := streamBuffers.LoadAndDelete(bufferKey); ok {
+		if buf, ok := v.([]byte); ok {
+			state.tail = buf
+		} else {
+			klog.Warningf("streamBuffers held unexpected type %T for requestID %s; discarding", v, requestID)
 		}
 	}
+	usage, final, resp := state.scan(requestID, bodyBytes, endOfStream, capture)
+	if state.tail != nil {
+		streamBuffers.Store(bufferKey, state.tail)
+	}
+	if final {
+		streamUsage.Delete(bufferKey)
+	} else if state.seenUsage {
+		streamUsage.Store(bufferKey, state.usage)
+	}
+	return usage, final, resp
+}
+
+// process keeps the test-observation API accurate without publishing payloads
+// or doing shared-map work on every token. Process also clears the marker on
+// cancellation, when the stream may never receive an end-of-stream chunk.
+func (s *sseState) process(requestID, key string, body []byte, end bool, capture *perfResponseCapture) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
+	wasPending := s.pending()
+	usage, final, resp := s.scan(requestID, body, end, capture)
+	if pending := s.pending(); pending != wasPending {
+		if pending {
+			pendingSSE.Store(key, struct{}{})
+		} else {
+			pendingSSE.Delete(key)
+		}
+	}
+	return usage, final, resp
+}
+
+func (s *sseState) scan(requestID string, bodyBytes []byte, endOfStream bool, capture *perfResponseCapture) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
+	usage, seenUsage := s.usage, s.seenUsage
 	final := endOfStream
 	defer func() {
 		if final {
-			streamUsage.Delete(bufferKey)
-		} else if seenUsage {
-			streamUsage.Store(bufferKey, usage)
+			s.usage, s.seenUsage = TokenUsage{}, false
+		} else {
+			s.usage, s.seenUsage = usage, seenUsage
 		}
 	}()
 
@@ -161,11 +207,9 @@ func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes 
 	// across two consecutive calls, and the split can land anywhere in the line --
 	// not only after "usage" has already appeared. Reassemble any trailing partial
 	// line carried over from the previous chunk before scanning.
-	if v, ok := streamBuffers.LoadAndDelete(bufferKey); ok {
-		buf, ok := v.([]byte)
-		if !ok {
-			klog.Warningf("streamBuffers held unexpected type %T for requestID %s; discarding", v, requestID)
-		} else if len(buf) == 0 {
+	if buf := s.tail; buf != nil {
+		s.tail = nil
+		if len(buf) == 0 {
 			// A previous call gave up on this line after it exceeded maxStreamBufferSize
 			// (see below). Discard bytes up to and including the next newline -- the rest
 			// of that same oversized line -- without attempting to validate/parse it, since
@@ -175,13 +219,13 @@ func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes 
 				bodyBytes = bodyBytes[idx+1:]
 			} else {
 				if !endOfStream {
-					streamBuffers.Store(bufferKey, streamBufferOverflow)
+					s.tail = streamBufferOverflow
 				}
 				return usage, final, nil
 			}
 		} else if !endOfStream && len(buf)+len(bodyBytes) <= maxStreamBufferSize && bytes.IndexByte(bodyBytes, '\n') < 0 {
 			// Still mid-line: extend the carried bytes instead of copying the whole line again.
-			streamBuffers.Store(bufferKey, append(buf, bodyBytes...))
+			s.tail = append(buf, bodyBytes...)
 			return usage, final, nil
 		} else {
 			bodyBytes = append(buf, bodyBytes...)
@@ -205,18 +249,18 @@ func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes 
 			if tail := bodyBytes[idx+1:]; len(tail) > 0 {
 				if len(tail) > maxStreamBufferSize {
 					klog.Warningf("requestID %s: buffered SSE line exceeded %d bytes; dropping remainder, usage extraction for that line may be lost", requestID, maxStreamBufferSize)
-					streamBuffers.Store(bufferKey, streamBufferOverflow)
+					s.tail = streamBufferOverflow
 				} else {
-					streamBuffers.Store(bufferKey, bytes.Clone(tail))
+					s.tail = bytes.Clone(tail)
 				}
 				bodyBytes = bodyBytes[:idx+1]
 			}
 		} else if len(bodyBytes) > 0 {
 			if len(bodyBytes) > maxStreamBufferSize {
 				klog.Warningf("requestID %s: buffered SSE line exceeded %d bytes; dropping remainder, usage extraction for that line may be lost", requestID, maxStreamBufferSize)
-				streamBuffers.Store(bufferKey, streamBufferOverflow)
+				s.tail = streamBufferOverflow
 			} else {
-				streamBuffers.Store(bufferKey, bytes.Clone(bodyBytes))
+				s.tail = bytes.Clone(bodyBytes)
 			}
 			bodyBytes = nil
 		}
@@ -404,13 +448,13 @@ func reuseOrNewEmptyResponseBody(slot **extProcPb.ProcessingResponse) *extProcPb
 // lifecycle and keeps the context valid until its final deferred cleanup.
 // The unused integer argument is retained for existing callers.
 func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, _ int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
-	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, model, stream, hasCompleted, nil, nil)
+	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, model, stream, hasCompleted, nil, nil, nil)
 }
 
 // handleResponseBody implements HandleResponseBody, lazily initializing and
 // reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
 // pass-through chunks that emit no headers or body edits.
-func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState, local *sseState) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
 		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
@@ -441,7 +485,11 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 	if stream {
 		var streamRes *extProcPb.ProcessingResponse
 		var final bool
-		usage, final, streamRes = processStreamingResponseWithCapture(requestID, routerCtx.TrackerKey(), b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, capture)
+		if local != nil {
+			usage, final, streamRes = local.process(requestID, routerCtx.TrackerKey(), b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, capture)
+		} else {
+			usage, final, streamRes = processStreamingResponseWithCapture(requestID, routerCtx.TrackerKey(), b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, capture)
+		}
 		if streamRes != nil {
 			if streamRes.GetImmediateResponse() != nil {
 				routerCtx.RespError = true

@@ -2990,7 +2990,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m1"`), EndOfStream: false},
 			},
 		}
-		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, "m1", false, false, &slot, nil)
+		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, "m1", false, false, &slot, nil, nil)
 		require.NotNil(t, midResp)
 		require.Nil(t, midResp.GetImmediateResponse())
 		require.False(t, complete)
@@ -3005,7 +3005,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`not-json`), EndOfStream: true},
 			},
 		}
-		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, "m1", false, false, nil, nil)
+		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, "m1", false, false, nil, nil, nil)
 		require.NotNil(t, badResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, badJSONCtx.RespError)
@@ -3022,7 +3022,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, "m1", false, false, nil, nil)
+		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, "m1", false, false, nil, nil, nil)
 		require.NotNil(t, fakeResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, fake200Ctx.RespError)
@@ -3042,7 +3042,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, "m1", true, false, nil, nil)
+		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, "m1", true, false, nil, nil, nil)
 		require.NotNil(t, resp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, rctx.RespError)
@@ -3129,4 +3129,57 @@ func TestResponseBuffers_SharedTraceparent(t *testing.T) {
 			assert.False(t, HasRequestBuffers(traceID))
 		})
 	}
+}
+
+func TestLocalSSEStateSplitUsageAndDone(t *testing.T) {
+	const trace = "shared-trace"
+	const key = trace + "-local"
+	defer pendingSSE.Delete(key)
+	line := []byte("data: {\"choices\":[{\"index\":0}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\r\n")
+	want := TokenUsage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}
+	for i := 1; i < len(line); i++ {
+		var state sseState
+		first := bytes.Clone(line[:i])
+		_, final, resp := state.process(trace, key, first, false, nil)
+		require.Nil(t, resp)
+		require.False(t, final)
+		require.True(t, state.pending())
+		clear(first) // Envoy can reuse the input after the callback.
+		usage, final, resp := state.process(trace, key, line[i:], false, nil)
+		require.Nil(t, resp)
+		require.False(t, final)
+		require.Equal(t, want, usage)
+		require.True(t, HasRequestBuffers(trace))
+		require.False(t, hasBufferFor(&streamBuffers, trace))
+		require.False(t, hasBufferFor(&streamUsage, trace))
+		usage, final, resp = state.process(trace, key, []byte("data: [DONE]\n\n"), false, nil)
+		require.Nil(t, resp)
+		require.True(t, final)
+		require.Equal(t, want, usage)
+		require.False(t, state.pending())
+		require.False(t, HasRequestBuffers(trace))
+	}
+}
+
+func TestLocalSSEStateOverflowAndIsolation(t *testing.T) {
+	const trace = "shared-overflow"
+	var a, b sseState
+	defer pendingSSE.Delete(trace + "-a")
+	defer pendingSSE.Delete(trace + "-b")
+	_, _, resp := a.process(trace, trace+"-a", bytes.Repeat([]byte("x"), maxStreamBufferSize+1), false, nil)
+	require.Nil(t, resp)
+	require.NotNil(t, a.tail)
+	require.Empty(t, a.tail)
+	_, _, resp = b.process(trace, trace+"-b", []byte("data: {\"usage\":"), false, nil)
+	require.Nil(t, resp)
+	usage, final, resp := a.process(trace, trace+"-a", []byte("ignored\ndata: {\"usage\":{\"total_tokens\":7}}\n"), true, nil)
+	require.Nil(t, resp)
+	require.True(t, final)
+	require.Equal(t, int64(7), usage.TotalTokens)
+	require.True(t, HasRequestBuffers(trace))
+	usage, final, resp = b.process(trace, trace+"-b", []byte("{\"total_tokens\":9}}\n"), true, nil)
+	require.Nil(t, resp)
+	require.True(t, final)
+	require.Equal(t, int64(9), usage.TotalTokens)
+	require.False(t, HasRequestBuffers(trace))
 }

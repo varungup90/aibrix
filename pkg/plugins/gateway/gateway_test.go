@@ -422,7 +422,8 @@ func TestProcess_CleansStreamUsageWhenStreamIsCutOff(t *testing.T) {
 	}).Times(3)
 	// The client goes away before the stream ends.
 	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Run(func(args mock.Arguments) {
-		assert.True(t, hasBufferFor(&streamUsage, requestID), "the running usage should be held until the stream ends")
+		assert.True(t, hasBufferFor(&pendingSSE, requestID), "the stream should have local pending state")
+		assert.False(t, hasBufferFor(&streamUsage, requestID), "Process must keep running counts local")
 		assert.True(t, !hasBufferFor(&requestBuffers, requestID) && !hasBufferFor(&streamBuffers, requestID) && HasRequestBuffers(requestID),
 			"HasRequestBuffers should report the running usage on its own")
 	}).Once()

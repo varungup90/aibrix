@@ -154,7 +154,8 @@ type Server struct {
 // Process cleanup; callers should invoke it after Process returns when asserting
 // terminal cleanup.
 func HasRequestBuffers(requestID string) bool {
-	return hasBufferFor(&requestBuffers, requestID) || hasBufferFor(&streamBuffers, requestID) || hasBufferFor(&streamUsage, requestID)
+	return hasBufferFor(&requestBuffers, requestID) || hasBufferFor(&pendingSSE, requestID) ||
+		hasBufferFor(&streamBuffers, requestID) || hasBufferFor(&streamUsage, requestID)
 }
 
 // hasBufferFor reports whether buffers holds state for any request with requestID. The keys
@@ -227,6 +228,7 @@ type processState struct {
 	// stream (never shared across streams) and initialized lazily on first
 	// pass-through chunk.
 	emptyRespBodyResp *extProcPb.ProcessingResponse
+	sse               sseState
 }
 
 var podName = os.Getenv("POD_NAME")
@@ -544,8 +546,7 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		if st.routerCtx != nil {
 			bufferKey := st.routerCtx.TrackerKey()
 			requestBuffers.Delete(bufferKey)
-			streamBuffers.Delete(bufferKey)
-			streamUsage.Delete(bufferKey)
+			pendingSSE.Delete(bufferKey)
 		}
 		// end spans created by this server
 		for _, span := range []trace.Span{st.toLastRespSpan, st.firstRespSpan, st.inferenceSpan} {
@@ -952,7 +953,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st))
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st), &st.sse)
 			if st.completed {
 				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)
