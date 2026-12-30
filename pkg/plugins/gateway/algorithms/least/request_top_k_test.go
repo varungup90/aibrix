@@ -859,7 +859,7 @@ func TestLowestCountsStable_MatchesStableSortPrefix(t *testing.T) {
 		maxCount := 1 + rng.IntN(8) // few distinct counts, so ties are common
 		candidates := make([]rankedPod, n)
 		for i := range candidates {
-			candidates[i] = rankedPod{pod: &v1.Pod{}, count: rng.IntN(maxCount)}
+			candidates[i] = rankedPod{index: i, count: rng.IntN(maxCount)}
 		}
 		want := make([]rankedPod, n)
 		copy(want, candidates)
@@ -874,7 +874,7 @@ func TestLowestCountsStable_MatchesStableSortPrefix(t *testing.T) {
 			got := lowestCountsStable(input, k)
 			require.Len(t, got, k, "trial %d n=%d k=%d", trial, n, k)
 			for i := 0; i < k; i++ {
-				require.Same(t, want[i].pod, got[i].pod, "trial %d n=%d k=%d position %d", trial, n, k, i)
+				require.Equal(t, want[i].index, got[i].index, "trial %d n=%d k=%d position %d", trial, n, k, i)
 			}
 		}
 	}
@@ -934,4 +934,35 @@ func TestLeastRequestTopKRouter_CandidateScoresAppliesRampAdjustment(t *testing.
 	adjusted, _ := router.CandidateScoresWithCounts(nil, pods, counts)
 	assert.Equal(t, scores, adjusted)
 	assert.Zero(t, counts[po2PodKey("podA")])
+}
+
+func TestLeastRequestTopKPreservesInputAndScorePositions(t *testing.T) {
+	withTopK(t, 1, 2)
+	withRamp(t, 0)
+	router := NewLeastRequestTopKRouterWithCache(&po2FakeCache{Running: map[string]int64{
+		"busy": 8, "idle": 1, "other": 5,
+	}})
+	pods := po2TestPods("busy", "idle", "other")
+	original := append([]*v1.Pod(nil), pods...)
+	ctx := newLrtkCtx("top-k-read-only")
+	defer ctx.Delete()
+	for _, input := range [][]*v1.Pod{pods, {pods[0], pods[1], pods[2], pods[1]}} {
+		before := append([]*v1.Pod(nil), input...)
+		list := newPo2PodList(input, nil)
+		for i := 0; i < 32; i++ {
+			scores, scored, err := router.ScoreAll(ctx, list)
+			require.NoError(t, err)
+			require.Len(t, scores, len(input))
+			for j, pod := range input {
+				require.Same(t, before[j], pod)
+				require.True(t, scored[j])
+				if pod == original[1] {
+					require.Greater(t, scores[j], -1.0)
+					require.LessOrEqual(t, scores[j], 1.0)
+				} else {
+					require.Equal(t, map[string]float64{"busy": 8, "other": 5}[pod.Name], scores[j])
+				}
+			}
+		}
+	}
 }

@@ -51,6 +51,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/config"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/encode"
 	pdrouter "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/router"
@@ -1264,7 +1265,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 					return "", types.ErrTargetReplicaInflightExceeded
 				}
 			}
-			// readyPods may alias the shared snapshot here (the clone guard runs below);
+			// readyPods may alias the shared snapshot here (podsForRoute runs below);
 			// PostRouteUpdate must treat readyPodList as read-only.
 			podList := &utils.PodArray{Pods: readyPods}
 			if err := updater.PostRouteUpdate(routeCtx, podList, readyPods[0]); err != nil {
@@ -1274,14 +1275,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		s.encodeMedia(routeCtx, encoders, hadEncoders)
 		return routeCtx.TargetAddress(), nil
 	}
-	// Clone unconditionally before shuffling and routing so that every
-	// downstream mutator (utils.Shuffle and routers such as session-affinity's
-	// fallbackPod) owns a private slice, regardless of which upstream stage
-	// returned a shared snapshot.
-	readyPods = slices.Clone(readyPods)
-	// The order only breaks ties between equally scored pods, so it needs to be unbiased, not
-	// unpredictable: crypto/rand here cost a syscall per pod on every request.
-	utils.Shuffle(readyPods)
+	readyPods = podsForRoute(router, readyPods)
 	// PD issues an additional HTTP request while routing. Pass the current span
 	// to that request without changing Context semantics for other routers.
 	if isPD {
@@ -1297,6 +1291,19 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		s.encodeMedia(routeCtx, encoders, hadEncoders)
 	}
 	return addr, err
+}
+
+// podsForRoute gives mutating routers a private, randomized list. Only the
+// concrete standalone top-K router reads the input without reordering it and
+// shuffles its own ranking. A blend containing top-K still needs unbiased
+// input order for the other scorers and the final tie-break.
+func podsForRoute(router types.Router, pods []*v1.Pod) []*v1.Pod {
+	if _, ok := router.(*least.LeastRequestTopKRouter); ok {
+		return pods
+	}
+	owned := slices.Clone(pods)
+	utils.Shuffle(owned)
+	return owned
 }
 
 // routablePodsFromList returns the routable pods from pods and, when pods is a

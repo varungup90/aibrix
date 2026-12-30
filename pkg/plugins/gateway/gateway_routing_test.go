@@ -1318,3 +1318,14 @@ func readRESPCommand(reader *bufio.Reader) ([]string, error) {
 	}
 	return command, nil
 }
+
+func TestPodsForRouteSharesOnlyStandaloneTopK(t *testing.T) {
+	pods := makeRoutableSnapshotPods(8, nil)
+	original := slices.Clone(pods)
+	router := least.NewLeastRequestTopKRouterWithCache(&MockCache{})
+	shared := podsForRoute(router, pods)
+	require.Same(t, &pods[0], &shared[0])
+	other := podsForRoute(&postRouteFunc{}, pods)
+	other[0] = nil
+	require.True(t, slices.Equal(pods, original))
+}

@@ -130,13 +130,14 @@ func (r *LeastRequestTopKRouter) Route(ctx *types.RoutingContext, readyPodList t
 		return "", fmt.Errorf("no ready pods available")
 	}
 
-	eligible, counts, minCount := r.eligibleLeastLoaded(ctx, readyPods)
-	target := eligible[rand.IntN(len(eligible))]
+	eligible := r.eligibleLeastLoaded(ctx, readyPods, nil)
+	pick := eligible[rand.IntN(len(eligible))]
+	target := readyPods[pick.index]
 	if klog.V(4).Enabled() {
 		klog.V(4).InfoS("least_request_top_k_selection",
 			"request_id", ctx.RequestID, "target_pod", target.Name,
-			"target_pod_count", counts[utils.GeneratePodKey(target.Namespace, target.Name)],
-			"min_count", minCount, "eligible_count", len(eligible), "candidate_count", len(readyPods))
+			"target_pod_count", pick.count,
+			"min_count", eligible[0].count, "eligible_count", len(eligible), "candidate_count", len(readyPods))
 	}
 
 	targetPort := routeutil.SelectTargetPortForPodWithLeastRequestCount(r.cache, target, readyPodList.ListPortsForPod())
@@ -244,21 +245,23 @@ func applyRampAdjustment[T int | int64](c cache.Cache, now time.Time, readyPods 
 	return adjusted
 }
 
-// eligibleLeastLoaded returns the prefix of readyPods, ranked by running-request count, that is
-// within the top K and within epsilon of the minimum, plus the per-pod counts (keyed by
-// utils.GeneratePodKey) and the minimum. Pods are shuffled before ranking so ties don't favor
-// readyPods order. Counts are ramp-adjusted first, so a new pod's zero doesn't anchor the
-// epsilon window. Shared by Route and ScoreAll.
-func (r *LeastRequestTopKRouter) eligibleLeastLoaded(ctx *types.RoutingContext, readyPods []*v1.Pod) (eligible []*v1.Pod, counts map[string]int, minCount int) {
-	counts = routeutil.RequestCounts(ctx, r.cache, readyPods)
+// eligibleLeastLoaded ranks private indices so the caller's pod order stays
+// intact. When scores is provided, fill the unjittered scores in input order
+// during the same pass. Rank on ramp-adjusted counts before applying epsilon.
+func (r *LeastRequestTopKRouter) eligibleLeastLoaded(ctx *types.RoutingContext, readyPods []*v1.Pod, scores []float64) []rankedPod {
+	counts := routeutil.RequestCounts(ctx, r.cache, readyPods)
 	counts = applyRampAdjustment(r.cache, r.now(), readyPods, counts)
 	if len(readyPods) == 0 {
-		return nil, counts, 0
+		return nil
 	}
 
 	candidates := make([]rankedPod, len(readyPods))
 	for i, pod := range readyPods {
-		candidates[i] = rankedPod{pod: pod, count: counts[utils.GeneratePodKey(pod.Namespace, pod.Name)]}
+		count := counts[utils.GeneratePodKey(pod.Namespace, pod.Name)]
+		candidates[i] = rankedPod{index: i, count: count}
+		if scores != nil {
+			scores[i] = float64(count)
+		}
 	}
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 
@@ -269,7 +272,7 @@ func (r *LeastRequestTopKRouter) eligibleLeastLoaded(ctx *types.RoutingContext, 
 	ranked := lowestCountsStable(candidates, k)
 
 	// Sorted ascending, so once one pod exceeds min+epsilon every later one does too.
-	minCount = ranked[0].count
+	minCount := ranked[0].count
 	n := k
 	if epsilon := leastRequestTopKEpsilon; epsilon >= 0 {
 		for n = 1; n < k; n++ {
@@ -278,17 +281,28 @@ func (r *LeastRequestTopKRouter) eligibleLeastLoaded(ctx *types.RoutingContext, 
 			}
 		}
 	}
-	eligible = make([]*v1.Pod, n)
-	for i := range eligible {
-		eligible[i] = ranked[i].pod
+	// Pod keys are normally unique. If a caller repeats a key, preserve
+	// ScoreAll's per-key eligibility for every occurrence of that pod.
+	if scores != nil && len(counts) < len(readyPods) && n < len(readyPods) {
+		keys := make(map[string]struct{}, n)
+		for _, candidate := range ranked[:n] {
+			pod := readyPods[candidate.index]
+			keys[utils.GeneratePodKey(pod.Namespace, pod.Name)] = struct{}{}
+		}
+		eligible := candidates[:0]
+		for _, candidate := range candidates {
+			pod := readyPods[candidate.index]
+			if _, ok := keys[utils.GeneratePodKey(pod.Namespace, pod.Name)]; ok {
+				eligible = append(eligible, candidate)
+			}
+		}
+		return eligible
 	}
-	return eligible, counts, minCount
+	return ranked[:n]
 }
 
-// rankedPod pairs a pod with its running-request count, so ranking reads each count once
-// instead of rebuilding the pod key on every comparison.
 type rankedPod struct {
-	pod   *v1.Pod
+	index int
 	count int
 }
 
@@ -330,20 +344,13 @@ func (r *LeastRequestTopKRouter) ScoreAll(ctx *types.RoutingContext, readyPodLis
 	scores := make([]float64, len(pods))
 	scored := make([]bool, len(pods))
 
-	eligible, counts, _ := r.eligibleLeastLoaded(ctx, pods)
-	eligibleSet := make(map[string]struct{}, len(eligible))
-	for _, pod := range eligible {
-		eligibleSet[utils.GeneratePodKey(pod.Namespace, pod.Name)] = struct{}{}
-	}
-
-	epsilon := leastRequestTopKEpsilon
-	for i, pod := range pods {
-		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-		score := float64(counts[podKey])
-		if _, ok := eligibleSet[podKey]; ok && epsilon >= 0 {
-			score -= rand.Float64() * float64(epsilon)
+	eligible := r.eligibleLeastLoaded(ctx, pods, scores)
+	if epsilon := leastRequestTopKEpsilon; epsilon >= 0 {
+		for _, candidate := range eligible {
+			scores[candidate.index] -= rand.Float64() * float64(epsilon)
 		}
-		scores[i] = score
+	}
+	for i := range scored {
 		scored[i] = true
 	}
 	return scores, scored, nil
