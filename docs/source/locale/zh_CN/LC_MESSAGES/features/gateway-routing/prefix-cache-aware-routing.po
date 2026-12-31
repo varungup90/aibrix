@@ -348,9 +348,13 @@ msgstr "``200000``"
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:105
 msgid ""
-"Maximum number of blocks in the index. The least recently updated blocks "
-"are evicted first."
-msgstr "索引中块的最大数量。最久未更新的块最先被淘汰。"
+"Maximum number of blocks in the index. The local prefix hash table divides "
+"this capacity among eight shards for limits of 8,192 blocks or more. Smaller "
+"tables use one shard. Each shard evicts its least recently updated blocks "
+"first, even if another shard has free space."
+msgstr ""
+"索引中块的最大数量。上限为 8,192 个块或更多时，本地前缀哈希表将总容量分配给八个分片。"
+"上限更小时只使用一个分片。即使其他分片还有空余容量，每个分片也会优先淘汰本分片中最久未更新的块。"
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:106
 msgid "``AIBRIX_PREFIX_CACHE_EVICTION_DURATION_MINS``"

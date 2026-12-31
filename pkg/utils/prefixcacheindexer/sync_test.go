@@ -42,9 +42,17 @@ func setBlockNumber(t *testing.T, n int) {
 	prefixCacheBlockNumber = n
 }
 
+func pendingCount(table *PrefixHashTable) int {
+	total := 0
+	for i := range table.shards {
+		total += table.shards[i].pending.count
+	}
+	return total
+}
+
 func podsOf(t *testing.T, table *PrefixHashTable, hash uint64, model string) []string {
 	t.Helper()
-	block, _ := table.store.Get(hash)
+	block, _ := table.shards[table.shardID(hash)].store.Get(hash)
 	var pods []string
 	for pod := range block.modelToPods[model] {
 		pods = append(pods, pod)
@@ -129,21 +137,21 @@ func TestPendingUpdatesAreBoundedDuringAnOutage(t *testing.T) {
 			table.RestoreUpdates(table.DrainUpdates())
 		}
 	}
-	assert.Equal(t, 100, table.pending.count)
+	assert.Equal(t, 100, pendingCount(table))
 
 	drained := table.DrainUpdates()
 	require.Len(t, drained, 1)
 	require.Len(t, drained[0].Hashes, 100)
 	table.AddPrefix([]uint64{999}, "m", "p")
-	assert.Equal(t, 1, table.pending.count, "a declined block is offered again on its next access")
+	assert.Equal(t, 1, pendingCount(table), "a declined block is offered again on its next access")
 
 	table.RestoreUpdates(drained)
-	assert.Equal(t, 100, table.pending.count, "restoring respects the limit too")
+	assert.Equal(t, 100, pendingCount(table), "restoring respects the limit too")
 
 	*clock = clock.Add(prefixCacheEvictionDuration + time.Second)
 	table.AddPrefix([]uint64{2000}, "m", "p")
 	table.DrainUpdates()
-	assert.Zero(t, table.pending.count)
+	assert.Zero(t, pendingCount(table))
 }
 
 func TestExpiredUpdatesAreNotPublished(t *testing.T) {
@@ -167,7 +175,7 @@ func TestApplyRemoteKeepsTheLatestAccess(t *testing.T) {
 	apply("ahead", now.Add(time.Hour))
 	apply("expired", now.Add(-prefixCacheEvictionDuration-time.Second))
 
-	block, ok := table.store.Get(1)
+	block, ok := table.shards[table.shardID(1)].store.Get(1)
 	require.True(t, ok)
 	assert.Equal(t, map[string]podAccess{
 		"a":     {seen: now.Add(-time.Minute).UnixNano(), published: now.Add(-time.Minute).UnixNano()},
@@ -493,7 +501,7 @@ func TestDroppedRetryCanBeQueuedOnNextAccess(t *testing.T) {
 		table.AddPrefix([]uint64{1}, "m", pod)
 	}
 	table.RestoreUpdates(failed)
-	require.Equal(t, 8, table.pending.count)
+	require.Equal(t, 8, pendingCount(table))
 	table.DrainUpdates()
 	table.AddPrefix([]uint64{1, 2}, "m", "p")
 	next := table.DrainUpdates()
@@ -515,4 +523,34 @@ func TestDroppedRetryPreservesNewerPublication(t *testing.T) {
 	table.DrainUpdates()
 	table.AddPrefix([]uint64{1}, "m", "p")
 	assert.Empty(t, table.DrainUpdates(), "a peer published a newer access while the batch was in flight")
+}
+
+func TestShardedSyncPreservesChainOrderAcrossRetry(t *testing.T) {
+	table, clock := newSyncTable(t)
+	hashes := []uint64{7, 0, 10, 23, 14, 4, 5, 17, 11, 9, 16, 22}
+	table.AddPrefix(hashes[:4], "model", "pod")
+	*clock = clock.Add(time.Second)
+	table.AddPrefix(hashes, "model", "pod")
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, hashes, updates[0].Hashes)
+	table.RestoreUpdates(updates)
+	assert.Equal(t, updates, table.DrainUpdates())
+}
+
+func TestShardedSyncRetriesAfterSkew(t *testing.T) {
+	setBlockNumber(t, hashShardCount*minBlocksPerShard)
+	table, _ := newSyncTable(t)
+	hashes := make([]uint64, minBlocksPerShard+1)
+	for i := range hashes {
+		hashes[i] = uint64(i * hashShardCount)
+	}
+	table.AddPrefix(hashes, "m", "a")
+	table.AddPrefix([]uint64{1}, "m", "b")
+	assert.Equal(t, minBlocksPerShard+1, pendingCount(table))
+	table.DrainUpdates()
+	table.AddPrefix(hashes[minBlocksPerShard:], "m", "a")
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, hashes[minBlocksPerShard:], updates[0].Hashes)
 }

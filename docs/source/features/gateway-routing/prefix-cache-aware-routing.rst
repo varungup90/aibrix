@@ -106,7 +106,7 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Size of a prefix block, in bytes of the tokenized prompt. With ``tiktoken`` each token counts as 4 bytes. Smaller blocks match finer prefixes but create more blocks to hash and store. With KV event sync, it only applies until a model's first KV event; after that the engine's block size is used.
    * - ``AIBRIX_PREFIX_CACHE_BLOCK_NUMBER``
      - ``200000``
-     - Maximum number of blocks in the index. The least recently updated blocks are evicted first.
+     - Maximum number of blocks in the index. The local prefix hash table divides this capacity among eight shards for limits of 8,192 blocks or more. Smaller tables use one shard. Each shard evicts its least recently updated blocks first, even if another shard has free space.
    * - ``AIBRIX_PREFIX_CACHE_EVICTION_DURATION_MINS``
      - ``20``
      - A block that has not been refreshed for this long expires. A block is refreshed each time the gateway routes a request that contains it. The same duration applies to each pod within a block: a pod that has not been routed the block for this long no longer counts as a match, even while the block stays cached for other pods.

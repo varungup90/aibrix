@@ -8,8 +8,8 @@ synchronization and keeps its local index.
 ## How it works
 
 - **Tracking** — `AddPrefix` queues each new (block, model, pod) combination. The next access
-  can refresh a prefix early when insertions reach half the table capacity or the reader
-  processes half the stream capacity. The half-table threshold is a heuristic. Hits on other
+  can refresh a prefix early when insertions reach half the shard capacity or the reader
+  processes half the stream capacity. The per-shard threshold is a heuristic. Hits on other
   blocks can push a shared prefix down a peer's LRU, so the peer may evict it sooner and
   temporarily miss a match. As a fallback, the first access after the refresh interval
   queues the prefix again. The interval is one minute or a quarter of
@@ -17,7 +17,8 @@ synchronization and keeps its local index.
   from peers restart the interval.
 - **Publishing** — each gateway publishes every `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` (default
   `10s`, with jitter). Failed writes back off to one minute. The pending queue holds up to
-  `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` distinct (block, model, pod) combinations. Refreshes and
+  `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` distinct (block, model, pod) combinations across all
+  shards. Each shard has the same queue limit as its local block capacity. Refreshes and
   retries share a slot and keep the newest queued timestamp. If a failed batch no longer fits,
   the gateway can queue the discarded hashes on their next access.
 - **Reading** — a separate loop waits on `XREAD` and applies other gateways' updates as they

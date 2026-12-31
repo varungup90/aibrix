@@ -392,7 +392,7 @@ func TestStalePodStopsMatchingHotPrefix(t *testing.T) {
 	matched, _ := cache.MatchPrefix(tokens, model, map[string]struct{}{hot: {}, stale: {}})
 	assert.Equal(t, map[string]int{hot: 100}, matched)
 
-	block, ok := cache.store.Get(hashes[0])
+	block, ok := cache.shards[cache.shardID(hashes[0])].store.Get(hashes[0])
 	assert.True(t, ok)
 	assert.NotContains(t, block.modelToPods[model], stale)
 	assert.Contains(t, block.modelToPods[model], hot)
@@ -574,4 +574,82 @@ func TestMatchPrefixScoredCacheSalt(t *testing.T) {
 
 func TestBlockSize(t *testing.T) {
 	assert.Equal(t, prefixCacheBlockSize, BlockSize())
+}
+
+// A later gap in the first shard must not mask an earlier gap in another.
+func TestShardedPrefixDepth(t *testing.T) {
+	table := NewPrefixHashTable()
+	hashes := []uint64{7, 2, 3, 10, 15, 18, 23, 26, 1}
+	ready := map[string]struct{}{"full": {}, "gap": {}, "short": {}, "suffix": {}}
+	table.AddPrefix(hashes, "m", "full")
+	table.AddPrefix([]uint64{7, 2, 10, 18, 23, 26, 1}, "m", "gap")
+	table.AddPrefix(hashes[:5], "m", "short")
+	table.AddPrefix(hashes[1:], "m", "suffix")
+	var calls []int
+	matches, returned := table.seqSearchPrefix(hashes, "m", ready, func(d int) int {
+		calls = append(calls, d)
+		return d * d
+	})
+	assert.Equal(t, []int{1, 2, 3, 4, 5, 6, 7, 8, 9}, calls)
+	assert.Equal(t, map[string]int{"full": 81, "gap": 4, "short": 25}, matches)
+	assert.Equal(t, []uint64{7, 2, 3, 10, 15, 18, 23, 26, 1}, returned)
+	assert.Len(t, ready, 4)
+}
+
+func TestShardCapacityAndEviction(t *testing.T) {
+	setBlockNumber(t, hashShardCount*minBlocksPerShard+3)
+	table := NewPrefixHashTable()
+	assert.Len(t, table.shards, hashShardCount)
+	// Overfill every shard by one. Only the oldest hash in each should go.
+	for i := range table.shards {
+		hashes := make([]uint64, table.shards[i].capacity+1)
+		for j := range hashes {
+			hashes[j] = uint64(j*hashShardCount + i)
+		}
+		table.AddPrefix(hashes, "m", "pod")
+		assert.Empty(t, podsOf(t, table, hashes[0], "m"))
+		assert.Equal(t, []string{"pod"}, podsOf(t, table, hashes[1], "m"))
+	}
+	assert.Equal(t, prefixCacheBlockNumber, table.Len())
+}
+
+func TestShardedPrefixConcurrentSync(t *testing.T) {
+	writer, _ := newSyncTable(t)
+	peer, _ := newSyncTable(t)
+	hashes := make([]uint64, 1025)
+	for i := range hashes {
+		hashes[i] = uint64(i * 13)
+	}
+	ready := map[string]struct{}{"pod": {}}
+	flush := func() {
+		for _, u := range writer.DrainUpdates() {
+			peer.ApplyRemote(u)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 12; j++ {
+				switch i {
+				case 0, 1:
+					writer.AddPrefix(hashes, "m", "pod")
+				case 2:
+					writer.seqSearchPrefix(hashes, "m", ready, nil)
+				case 3:
+					writer.RestoreUpdates(writer.DrainUpdates())
+				case 4:
+					writer.RefreshOnNextAccess()
+				case 5:
+					flush()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	flush()
+	matches, _ := peer.seqSearchPrefix(hashes, "m", ready, nil)
+	assert.Equal(t, 100, matches["pod"])
+	assert.Empty(t, peer.DrainUpdates())
 }

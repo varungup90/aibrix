@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -58,14 +59,67 @@ func GetSharedPrefixHashTable() *PrefixHashTable {
 	return sharedInstance
 }
 
+const (
+	hashShardCount    = 8
+	minBlocksPerShard = 1024
+)
+
 type PrefixHashTable struct {
-	mu      sync.RWMutex
-	seed    uint64
-	store   lrustore.Store[uint64, Block]
-	pending *pendingUpdates // local changes to publish; nil unless sync is enabled
-	// now is the clock for pod access times; tests replace it.
-	now func() time.Time
+	seed   uint64
+	shards []prefixShard
+	// Rotate the first write so concurrent updates of the same chain spread out.
+	next atomic.Uint64
+	// A drain must not split a local update across two sync periods. Writers
+	// share this lock and take only one shard lock at a time.
+	syncMu    sync.RWMutex
+	firstSeen atomic.Int64
+	now       func() time.Time
 }
+
+type prefixShard struct {
+	mu       sync.RWMutex
+	store    lrustore.Store[uint64, Block]
+	capacity int
+	pending  *pendingUpdates
+}
+
+// Group positions without changing the hash slice retained by the router.
+// Positions in each shard stay in chain order. The same buffer can also
+// hold scores by depth once the lookup has finished.
+type hashPositions struct {
+	offsets [hashShardCount + 1]int
+	indices []int
+}
+
+var positionPool = sync.Pool{New: func() any { return new(hashPositions) }}
+
+func (c *PrefixHashTable) shardID(hash uint64) int {
+	return int(hash) & (len(c.shards) - 1)
+}
+
+func (c *PrefixHashTable) positions(hashes []uint64) *hashPositions {
+	p := positionPool.Get().(*hashPositions)
+	if cap(p.indices) < len(hashes) {
+		p.indices = make([]int, len(hashes))
+	}
+	p.indices = p.indices[:len(hashes)]
+	clear(p.offsets[:])
+	for _, h := range hashes {
+		p.offsets[c.shardID(h)+1]++
+	}
+	for i := range c.shards {
+		p.offsets[i+1] += p.offsets[i]
+	}
+	next := p.offsets
+	for i, h := range hashes {
+		shard := c.shardID(h)
+		p.indices[next[shard]] = i
+		next[shard]++
+	}
+	return p
+}
+
+func (p *hashPositions) forShard(i int) []int { return p.indices[p.offsets[i]:p.offsets[i+1]] }
 
 type Block struct {
 	modelToPods map[string]map[string]podAccess // model_name: map[pod_key]access, pod_key is namespace/name
@@ -112,19 +166,30 @@ func prefixCacheHashSeed(syncEnabled bool) uint64 {
 func NewPrefixHashTable() *PrefixHashTable {
 	syncEnabled := SyncEnabled()
 	seed := prefixCacheHashSeed(syncEnabled)
+	// Avoid fragmenting small caches into tiny LRUs. Shard counts must be
+	// powers of two, and the distributed capacities sum to the configured limit.
+	n := hashShardCount
+	if prefixCacheBlockNumber < hashShardCount*minBlocksPerShard {
+		n = 1
+	}
 	klog.InfoS("prefix_cache_hash_table_configurations",
+		"shards", n,
 		"prefix_cache_hash_seed", seed,
 		"prefix_cache_sync_enabled", syncEnabled,
 		"prefix_cache_block_number", prefixCacheBlockNumber,
 		"prefix_cache_block_size", prefixCacheBlockSize,
 		"prefix_cache_block_eviction_interval_seconds", prefixCacheEvictionInterval,
 		"prefix_cache_block_eviction_duration_minutes", prefixCacheEvictionDuration)
-	instance := &PrefixHashTable{
-		seed:  seed,
-		now:   time.Now,
-		store: lrustore.NewLRUStore[uint64, Block](prefixCacheBlockNumber, prefixCacheEvictionDuration, prefixCacheEvictionInterval, func() time.Time { return time.Now() }),
+	c := &PrefixHashTable{seed: seed, now: time.Now, shards: make([]prefixShard, n)}
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.capacity = prefixCacheBlockNumber / n
+		if i < prefixCacheBlockNumber%n {
+			shard.capacity++
+		}
+		shard.store = lrustore.NewLRUStore[uint64, Block](shard.capacity, prefixCacheEvictionDuration, prefixCacheEvictionInterval, time.Now)
 	}
-	return instance
+	return c
 }
 
 // MatchPrefix matches the input token prefix's if already cached
@@ -141,8 +206,8 @@ func (c *PrefixHashTable) MatchPrefix(tokens []byte, model string, readyPods map
 // MatchPrefixScored is MatchPrefix for a request with a cache_salt ("" for none), with the
 // percentage of a match chosen by percent, from the number of blocks matched (1 to the number of
 // complete blocks). The returned hashes carry the salt, so adding them to a pod makes it match
-// only requests with the same salt. percent runs under the read lock, so it must be fast and must
-// not call back into the table. A nil percent scores by the share of blocks matched.
+// only requests with the same salt. percent is called once per matched depth, in increasing order.
+// A nil percent scores by the share of blocks matched.
 func (c *PrefixHashTable) MatchPrefixScored(tokens []byte, model, cacheSalt string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
 	prefixHashes := getPrefixHashes(c.seed, cacheSalt, tokens)
 	return c.seqSearchPrefix(prefixHashes, model, readyPods, percent)
@@ -154,80 +219,165 @@ func BlockSize() int {
 	return prefixCacheBlockSize
 }
 
-func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	// A pod that has not been routed this prefix for the eviction duration has
-	// most likely evicted it, even if the block stays cached for other pods.
-	staleBefore := c.now().Add(-prefixCacheEvictionDuration).UnixNano()
-	// podkey -> %prefixmatch
-	prefixMatchPods := make(map[string]int)
-	alive := readyPods
-	for i := 0; i < len(prefixHashes); i++ {
-		prefixHash := prefixHashes[i]
-		block, ok := c.store.Get(prefixHash)
-		if !ok {
-			break
-		}
-
-		blockPods := block.modelToPods[model]
-		if len(blockPods) == 0 {
-			break
-		}
-
-		var prefixMatchPercent int
-		if percent != nil {
-			prefixMatchPercent = percent(i + 1)
-		} else {
-			prefixMatchPercent = (i + 1) * 100 / len(prefixHashes)
-		}
-		// Integer division drops a real hit on a long prompt to 0, which then
-		// ties with pods that matched nothing. Keep the hit visible.
-		if prefixMatchPercent <= 0 {
-			prefixMatchPercent = 1
-		}
-		if alive = matchPods(blockPods, alive, i > 0, prefixMatchPods, prefixMatchPercent, staleBefore); len(alive) == 0 {
-			break
-		}
-	}
-	return prefixMatchPods, prefixHashes
+type prefixMatch struct {
+	pod   string
+	depth int
 }
 
-// AddPrefix add prefix hashes for input tokens. pod is the pod key, namespace/name.
-func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := c.now().UnixNano()
-	staleBefore := now - int64(prefixCacheEvictionDuration)
-	seen := c.pending.begin(now, len(prefixHashes))
-	var group *pendingHashes
-	for i, prefixHash := range prefixHashes {
-		block, blockPods := c.blockPods(prefixHash, model, staleBefore)
-		access := blockPods[pod]
-		access.seen = now
-		if c.pending.wants(access, now) {
-			if group == nil {
-				group = c.pending.group(model, pod, len(prefixHashes)-i)
-			}
-			if c.pending.queue(group, prefixHash, seen) {
-				access.published = seen
+// Only fresh, ready holders of the first block can match. Walk the smaller
+// set and leave the caller's ready set untouched.
+func firstMatches(dst []prefixMatch, holders map[string]podAccess, ready map[string]struct{}, staleBefore int64, depth int) []prefixMatch {
+	if len(holders) < len(ready) {
+		for pod, access := range holders {
+			if _, ok := ready[pod]; ok && access.seen >= staleBefore {
+				dst = append(dst, prefixMatch{pod, depth})
 			}
 		}
-		blockPods[pod] = access
-		c.store.Put(prefixHash, block)
+	} else {
+		for pod := range ready {
+			if access, ok := holders[pod]; ok && access.seen >= staleBefore {
+				dst = append(dst, prefixMatch{pod, depth})
+			}
+		}
+	}
+	return dst
+}
+
+// A missing block caps the match at its original position, regardless of
+// which shard we visit first. Retire a candidate for this shard by moving
+// it to the end. Another shard can still find an earlier gap.
+func (s *prefixShard) limitMatches(hashes []uint64, indices []int, model string, staleBefore int64, active []prefixMatch) {
+	for _, idx := range indices {
+		if len(active) == 0 {
+			return
+		}
+		block, _ := s.store.Get(hashes[idx])
+		holders := block.modelToPods[model]
+		for i := 0; i < len(active); {
+			candidate := &active[i]
+			if idx < candidate.depth {
+				if access, ok := holders[candidate.pod]; ok && access.seen >= staleBefore {
+					i++
+					continue
+				}
+				candidate.depth = idx
+			}
+			last := len(active) - 1
+			active[i], active[last] = active[last], active[i]
+			active = active[:last]
+		}
+	}
+}
+
+func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
+	matches := make(map[string]int)
+	if len(prefixHashes) == 0 || len(readyPods) == 0 {
+		return matches, prefixHashes
+	}
+	pos := c.positions(prefixHashes)
+	defer positionPool.Put(pos)
+	staleBefore := c.now().Add(-prefixCacheEvictionDuration).UnixNano()
+	candidates := make([]prefixMatch, 0, 8)
+	first := c.shardID(prefixHashes[0])
+	for j := range c.shards {
+		i := (first + j) % len(c.shards)
+		indices := pos.forShard(i)
+		if len(indices) == 0 {
+			continue
+		}
+		shard := &c.shards[i]
+		shard.mu.RLock()
+		if j == 0 {
+			block, _ := shard.store.Get(prefixHashes[0])
+			candidates = firstMatches(candidates, block.modelToPods[model], readyPods, staleBefore, len(prefixHashes))
+			indices = indices[1:]
+		}
+		shard.limitMatches(prefixHashes, indices, model, staleBefore, candidates)
+		shard.mu.RUnlock()
+		if len(candidates) == 0 {
+			return matches, prefixHashes
+		}
+	}
+
+	// Media scorers accumulate weights in chain order. Reuse the positions
+	// buffer so all pods with the same depth get the same score.
+	scored := 0
+	for _, candidate := range candidates {
+		depth := candidate.depth
+		if percent == nil {
+			matches[candidate.pod] = max(1, depth*100/len(prefixHashes))
+			continue
+		}
+		for scored < depth {
+			pos.indices[scored] = max(1, percent(scored+1))
+			scored++
+		}
+		matches[candidate.pod] = pos.indices[depth-1]
+	}
+	return matches, prefixHashes
+}
+
+// AddPrefix records the prefix on the pod identified by namespace/name.
+func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
+	if len(prefixHashes) == 0 {
+		return
+	}
+	pos := c.positions(prefixHashes)
+	defer positionPool.Put(pos)
+	c.syncMu.RLock()
+	defer c.syncMu.RUnlock()
+	// An odd stride visits every starting shard even for fixed-size prompts.
+	stride := uint64(len(prefixHashes)) | 1
+	start := c.next.Add(stride) - stride
+	now := c.now().UnixNano()
+	if c.shards[0].pending != nil && c.firstSeen.Load() == 0 {
+		c.firstSeen.CompareAndSwap(0, now)
+	}
+	firstSeen := c.firstSeen.Load()
+	first := c.shardID(start)
+	for j := range c.shards {
+		i := (first + j) % len(c.shards)
+		indices := pos.forShard(i)
+		if len(indices) == 0 {
+			continue
+		}
+		shard := &c.shards[i]
+		shard.mu.Lock()
+		shard.addPrefix(prefixHashes, indices, model, pod, now, firstSeen, start)
+		shard.mu.Unlock()
+	}
+}
+
+func (s *prefixShard) addPrefix(hashes []uint64, indices []int, model, pod string, now, firstSeen int64, start uint64) {
+	staleBefore := now - int64(prefixCacheEvictionDuration)
+	seen := s.pending.begin(now, firstSeen, len(indices))
+	var group pendingHashes
+	for j, idx := range indices {
+		hash := hashes[idx]
+		block, pods := s.blockPods(hash, model, staleBefore)
+		access := pods[pod]
+		access.seen = max(access.seen, now)
+		if s.pending.wants(access, now) {
+			if group == nil {
+				group = s.pending.group(model, pod, len(indices)-j)
+			}
+			if s.pending.queue(group, hash, seen, start+uint64(idx)) {
+				access.published = max(access.published, seen)
+			}
+		}
+		pods[pod] = access
+		s.store.Put(hash, block)
 	}
 }
 
 // blockPods returns the block, new if it is not cached, and its pods for model without the ones
 // last routed before staleBefore. Each Put refreshes the whole block, so a block that stays hot
 // would otherwise keep every pod it was ever routed to. The caller holds the write lock.
-func (c *PrefixHashTable) blockPods(prefixHash uint64, model string, staleBefore int64) (Block, map[string]podAccess) {
-	block, ok := c.store.Get(prefixHash)
+func (s *prefixShard) blockPods(prefixHash uint64, model string, staleBefore int64) (Block, map[string]podAccess) {
+	block, ok := s.store.Get(prefixHash)
 	if !ok {
-		if c.pending != nil {
-			c.pending.insertions++
+		if s.pending != nil {
+			s.pending.insertions++
 		}
 		block = Block{modelToPods: make(map[string]map[string]podAccess, 1)}
 	}
@@ -243,45 +393,6 @@ func (c *PrefixHashTable) blockPods(prefixHash uint64, model string, staleBefore
 		}
 	}
 	return block, pods
-}
-
-// matchPods records prefixMatchPercent for the pods in alive that also hold this block, and
-// returns them: only they can match the next block. A pod last routed the block before
-// staleBefore does not count. It walks the smaller of the block's holders and alive, so a block
-// costs O(min(holders, alive)) instead of O(ready pods). alive is narrowed in place only when
-// owned, i.e. when an earlier call built it; the caller's ready-pod set is never modified.
-func matchPods(blockPods map[string]podAccess, alive map[string]struct{}, owned bool, prefixMatchPods map[string]int, prefixMatchPercent int, staleBefore int64) map[string]struct{} {
-	if owned && len(alive) <= len(blockPods) {
-		for pod := range alive {
-			if access, ok := blockPods[pod]; ok && access.seen >= staleBefore {
-				prefixMatchPods[pod] = prefixMatchPercent
-			} else {
-				delete(alive, pod)
-			}
-		}
-		return alive
-	}
-	next := make(map[string]struct{}, min(len(blockPods), len(alive)))
-	keep := func(pod string, access podAccess) {
-		if access.seen >= staleBefore {
-			prefixMatchPods[pod] = prefixMatchPercent
-			next[pod] = struct{}{}
-		}
-	}
-	if len(blockPods) < len(alive) {
-		for pod, access := range blockPods {
-			if _, ok := alive[pod]; ok {
-				keep(pod, access)
-			}
-		}
-	} else {
-		for pod := range alive {
-			if access, ok := blockPods[pod]; ok {
-				keep(pod, access)
-			}
-		}
-	}
-	return next
 }
 
 // getPrefixHashes returns the chained hashes of the complete blocks of tokens. Engines share no
@@ -336,7 +447,9 @@ func (c *PrefixHashTable) GetPrefixHashes(tokens []byte) []uint64 {
 
 // Len returns the number of cached prefix blocks.
 func (c *PrefixHashTable) Len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.store.Len()
+	total := 0
+	for i := range c.shards {
+		total += c.shards[i].store.Len()
+	}
+	return total
 }
