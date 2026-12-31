@@ -1287,13 +1287,38 @@ func appendQuoted(dst []byte, s string) []byte {
 
 const hexDigits = "0123456789abcdef"
 
+// needsJSONEscape reports whether any byte of a word is below 0x20, a quote or
+// a backslash. Subtracting the threshold sets the high bit of a smaller byte.
+// Mask off bytes already high (including UTF-8). A borrow into another byte
+// is harmless here because we only ask whether any byte matched.
+func needsJSONEscape(word uint64) bool {
+	const ones = 0x0101010101010101
+	const high = 0x8080808080808080
+	quote := word ^ ('"' * ones)
+	slash := word ^ ('\\' * ones)
+	controls := (word - 0x20*ones) &^ word
+	quotes := (quote - ones) &^ quote
+	slashes := (slash - ones) &^ slash
+	return (controls|quotes|slashes)&high != 0
+}
+
 // appendEscaped writes s with only the JSON escapes that are required, so the text of a string
 // does not depend on how the client escaped it. Python's json module sends a non-ASCII
 // character such as é as a \u escape, most other clients send the character itself, and both
 // are written here as the character.
 func appendEscaped(dst []byte, s string) []byte {
+	// Grow for text as it is written, after blob detection. Allow one extra
+	// escape byte per 16 bytes of text, capped at 64 KiB. Denser escapes
+	// can still grow the slice normally.
+	if len(s) > cap(dst)-len(dst) {
+		dst = slices.Grow(dst, len(s)+min(len(s)/16, 64<<10))
+	}
 	start := 0
 	for i := 0; i < len(s); i++ {
+		if len(s)-i >= 8 && !needsJSONEscape(binary.LittleEndian.Uint64([]byte(s[i:i+8]))) {
+			i += 7
+			continue
+		}
 		c := s[i]
 		if c >= 0x20 && c != '"' && c != '\\' {
 			continue

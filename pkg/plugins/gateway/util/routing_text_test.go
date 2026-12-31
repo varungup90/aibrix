@@ -34,6 +34,44 @@ func buildPrompt(body string) PromptText {
 	return NewPromptTextBuilder(DefaultPromptTextConfig()).Build("test", []byte(body))
 }
 
+func TestAppendEscapedBytePositions(t *testing.T) {
+	// Cover every byte in each position of a word and in a short tail. Non-ASCII
+	// bytes are preserved, even if they aren't part of a valid UTF-8 sequence.
+	for n := 0; n < 16; n++ {
+		left, right := strings.Repeat("a", n), strings.Repeat("z", 15-n)
+		for c := 0; c < 256; c++ {
+			raw := string([]byte{byte(c)})
+			escaped := raw
+			switch c {
+			case '"', '\\':
+				escaped = "\\" + raw
+			case '\n':
+				escaped = "\\n"
+			case '\r':
+				escaped = "\\r"
+			case '\t':
+				escaped = "\\t"
+			default:
+				if c < 0x20 {
+					escaped = fmt.Sprintf("\\u%04x", c)
+				}
+			}
+			require.Equal(t, "prefix"+left+escaped+right, string(appendEscaped([]byte("prefix"), left+raw+right)))
+		}
+	}
+}
+
+func TestLongEscapedPrompt(t *testing.T) {
+	const line = "Clouds over the valley, rain at the coast. "
+	const count = 4096
+	raw := strings.Repeat(line+`\u000a`, count) + `\t\/\\\"\ud83d\ude00\b\f`
+	want := strings.Repeat(line+"\n", count) + "\t/\\\"😀\b\f"
+	key := strings.Repeat(line+`\n`, count) + `\t/\\\"😀\u0008\u000c`
+	p := buildPrompt(`{"messages":[{"content":"` + raw + `"}]}`)
+	require.Equal(t, want, p.Plain)
+	require.Equal(t, `"messages":[{"content":"`+key+`"}`, p.Key)
+}
+
 // commonPrefix returns how many leading bytes a and b share.
 func commonPrefix(a, b string) int {
 	n := 0
@@ -535,6 +573,7 @@ func benchmarkBodies() map[string][]byte {
 	image := base64.StdEncoding.EncodeToString(make([]byte, 512<<10))
 	tools := `[{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]`
 	return map[string][]byte{
+		"chat-lines":   []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat(`Rain was reported at the coastal station. The temperature dropped overnight.\n`, 1<<15) + `"}]}`),
 		"chat-short":   []byte(`{"model":"m","temperature":0.2,"messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"hello"}]}`),
 		"chat-50turns": []byte(`{"model":"m","tools":` + tools + `,"messages":[` + strings.Repeat(turn, 50) + `{"role":"user","content":"and then?"}]}`),
 		"chat-image":   []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + image + `"}}]}]}`),

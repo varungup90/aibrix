@@ -283,13 +283,18 @@ func decodeString(raw []byte) string {
 	out := make([]byte, 0, len(inner))
 	out = append(out, inner[:escape]...)
 	for i := escape; i < len(inner); i++ {
-		c := inner[i]
-		if c != '\\' {
-			out = append(out, c)
-			continue
+		if inner[i] != '\\' {
+			// Copy the whole literal run between escapes, e.g. a line of prose.
+			next := bytes.IndexByte(inner[i:], '\\')
+			if next < 0 {
+				out = append(out, inner[i:]...)
+				break
+			}
+			out = append(out, inner[i:i+next]...)
+			i += next
 		}
 		if i+1 >= len(inner) {
-			out = append(out, c)
+			out = append(out, '\\')
 			continue
 		}
 		i++
