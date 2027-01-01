@@ -489,6 +489,35 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 	return winner, byPod, nil
 }
 
+// loadPair limits the scoring policy to load-balance paired with prefix-cache
+// or least-request. Other blends and single-strategy routers keep their scales.
+func (cfg *MultiRouterConfig) loadPair() bool {
+	if cfg == nil || len(cfg.Items) != 2 {
+		return false
+	}
+	a, b := cfg.Items[0].Name, cfg.Items[1].Name
+	if b == string(RouterLoadBalance) {
+		a, b = b, a
+	}
+	return a == string(RouterLoadBalance) && (b == string(RouterPrefixCache) ||
+		b == string(RouterLeastRequest) || b == string(RouterLeastRequestTopK))
+}
+
+// A match already has a natural scale. A lone 1% hit must not get the
+// same credit as a completely cached prompt.
+func prefixFractions(out, scores []float64, scored []bool) []float64 {
+	if out == nil {
+		out = make([]float64, len(scores))
+	}
+	for i, score := range scores {
+		out[i] = 0
+		if scored[i] && score > 0 && !math.IsInf(score, 1) {
+			out[i] = min(score, 100) / 100
+		}
+	}
+	return out
+}
+
 // scoreAndRankSlice returns the winner and the final scores in pod-list order.
 func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, readyPodList types.PodList) (*v1.Pod, []float64, error) {
 	pods := readyPodList.All()
@@ -517,6 +546,10 @@ func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, ready
 		return nil, nil, errors.New("total weight must be greater than zero")
 	}
 
+	var bounds *types.ScoutScoreBounds
+	if slot := ctx.ScoutBounds(); slot != nil && m.config.loadPair() {
+		bounds = slot.Load()
+	}
 	// Iterate over each sub-strategy
 	for _, item := range m.config.Items {
 		scorer := m.scorers[item.Name]
@@ -530,7 +563,17 @@ func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, ready
 		}
 
 		// 2. Normalize to [0, 1] based on polarity
-		normScores := m.normalizeScoresArray(scores, scored, scorer.Polarity())
+		var normScores []float64
+		switch {
+		case item.Name == string(RouterPrefixCache) && m.config.loadPair():
+			normScores = prefixFractions(nil, scores, scored)
+		case bounds != nil && item.Name == string(RouterLoadBalance):
+			normScores = routeutil.NormalizeLeastWithBounds(scores, scored, bounds.Load)
+		case bounds != nil:
+			normScores = routeutil.NormalizeLeastWithBounds(scores, scored, bounds.Requests)
+		default:
+			normScores = m.normalizeScoresArray(scores, scored, scorer.Polarity())
+		}
 
 		// 3. Aggregate into final sum
 		weightFraction := float64(item.Coefficient) / totalWeight

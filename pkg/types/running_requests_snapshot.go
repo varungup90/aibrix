@@ -52,7 +52,7 @@ func (r *RoutingContext) StartRunningRequestsSnapshot() {
 	if r == nil {
 		return
 	}
-	r.podLookup.Store(&atomic.Value{})
+	r.lookups.Store(&decisionLookups{})
 	r.runningRequests.Store(&runningRequestsSnapshot{})
 }
 
@@ -63,7 +63,31 @@ func (r *RoutingContext) StopRunningRequestsSnapshot() {
 		return
 	}
 	r.runningRequests.Store(nil)
-	r.podLookup.Store(nil)
+	r.lookups.Store(nil)
+}
+
+// ScoreRange holds the finite extrema after clipping a scout's raw scores.
+type ScoreRange struct{ Min, Max float64 }
+
+// ScoutScoreBounds are immutable after publication. They carry no counts or pod references.
+type ScoutScoreBounds struct {
+	Load, Requests ScoreRange
+}
+
+type decisionLookups struct {
+	pods   atomic.Value
+	bounds atomic.Pointer[ScoutScoreBounds]
+}
+
+// ScoutBounds returns this decision's slot, or nil outside a decision.
+// A late write to a captured slot cannot reach the next request or retry.
+func (r *RoutingContext) ScoutBounds() *atomic.Pointer[ScoutScoreBounds] {
+	if r != nil {
+		if l := r.lookups.Load(); l != nil {
+			return &l.bounds
+		}
+	}
+	return nil
 }
 
 // PodLookup returns the slot in which the strategies of the current routing decision share the
@@ -74,7 +98,10 @@ func (r *RoutingContext) PodLookup() *atomic.Value {
 	if r == nil {
 		return nil
 	}
-	return r.podLookup.Load()
+	if l := r.lookups.Load(); l != nil {
+		return &l.pods
+	}
+	return nil
 }
 
 // RunningRequests returns the running-request count of pods, keyed by utils.GeneratePodKey,

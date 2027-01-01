@@ -43,7 +43,7 @@ import (
 // pods, plus up to K pods a strategy finds directly (prefix-cache's holders of the request's
 // prefix, see types.CandidateFinder), is scored on each strategy's in-memory estimate
 // (types.CandidateScorer), blended with the router's weights and normalization. The best K/2
-// of the scout are kept and the other K/2 are drawn at random from the whole fleet. A
+// of the scout are kept and the other K/2 are drawn at random, preferring pods below the cap. A
 // request's prefix holders, its least-loaded pods and the pods with the most KV headroom so
 // compete for the same K slots, as they compete in the router's blend. Estimating only a scout
 // keeps the stage's own work bounded by K too: estimating every ready pod costs about a
@@ -72,11 +72,11 @@ var routingCandidateK = loadRoutingCandidateK()
 const candidateScoutFactor = 4
 
 // The best K/2 scouted pods (rounded down) are ranked into the set; the other slots go to pods
-// drawn at random from the whole fleet. The random half does two jobs. The estimates lag (other
+// drawn at random. The random half does two jobs. The estimates lag (other
 // gateways' running counts by up to one remote-reader sweep interval, scraped engine metrics by up
 // to one scrape interval), so between refreshes every request ranks the same pods first; random
 // pods keep others in view, and the exact scoring that follows decides between them. And the
-// load-imbalance gate and the blend's normalization run on the candidates and assume they look
+// load-imbalance gate and any shortlist normalization assume the candidates look
 // like the fleet: with three quarters ranked, the set mixes idle pods with hot prefix holders,
 // the gate fires against the holders and prefix affinity collapses (candidatesim,
 // TestCandidateSelectionKOnly). It is not a knob: it guards the ranking.
@@ -85,8 +85,8 @@ func candidateRankedSlots(k int) int { return k / 2 }
 // candidateSafeStrategies are the strategies whose choice depends only on the pods they are
 // given, so routing over a sample changes which pods compete but not the formulas that judge
 // them. Checks that compare a pod with the rest of its pool (the gate's spread, prefix-cache's
-// standard-deviation check, the blend's normalization) then compare it with the sample, not the
-// fleet. A new strategy is kept off the candidate stage until it is added here.
+// standard-deviation check, any shortlist normalization) can then compare it with the sample.
+// A new strategy is kept off the candidate stage until it is added here.
 // Strategies that keep a global view (vtc's fairness, the queue router, session pins, the external
 // router, and the exclusive slo routers) always see every ready pod. The
 // exclusive pd router runs its own RoleSet-aligned candidate stage via types.CandidateSelector
@@ -138,10 +138,9 @@ func candidateStageApplies(ctx *types.RoutingContext) bool {
 // readyPods slice, and is skipped at zero cost when nil. If filterScout returns an empty slice,
 // the unfiltered scout is kept so the caller's fallback stays in charge.
 //
-// When the request has a per-replica inflight cap, the pods the stage is about to rank are also
-// filtered on this gateway's in-memory running counts, so the ranked slots do not go to pods the
-// Redis filter is about to drop. That read is process memory only and bounded by the scout; the
-// Redis filter stays the source of truth for the 429 (see excludeInflightSaturated).
+// When the request has a per-replica inflight cap, both ranked and random slots prefer scouted
+// pods below the cap according to this gateway's in-memory running counts. The read is bounded by
+// the scout. The exact filter still decides whether to return a 429.
 func SelectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, filterScout func([]*v1.Pod) []*v1.Pod) []*v1.Pod {
 	return selectCandidatesWithMetric(ctx, c, router, readyPods, nil, ctx.RoutingOverrides().Candidate.K, filterScout, true)
 }
@@ -207,6 +206,10 @@ func selectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Rou
 // selectCandidatesWithMetric is the stage itself. countDecision says whether a decision it
 // narrows is added to aibrix_routing_candidate_selections_total.
 func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, readyPodList types.PodList, k int, filterScout func([]*v1.Pod) []*v1.Pod, countDecision bool) []*v1.Pod {
+	// Blacklist reselection may run again within the same decision.
+	if slot := ctx.ScoutBounds(); slot != nil {
+		slot.Store(nil)
+	}
 	if k <= 0 || len(readyPods) <= k || !candidateStageApplies(ctx) {
 		return readyPods
 	}
@@ -215,12 +218,19 @@ func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router
 	picked := make(map[*v1.Pod]struct{}, k)
 	ranked, scouted, excludedByFilter, excluded := 0, 0, 0, 0
 	path := candidatePathNoEstimate
+	randomPool := readyPods
 	parts := candidateParts(router)
-	if candidateRankedSlots(k) == 0 {
+	switch {
+	case candidateRankedSlots(k) == 0:
 		// K = 1 ranks no slot, so estimating would only cost time.
 		path = candidatePathNoRankedSlot
-	} else if hasEstimate(parts) {
+		parts = nil
+	case hasEstimate(parts):
 		path = candidatePathEstimateFailed
+	default:
+		parts = nil
+	}
+	if len(parts) > 0 || inflightCap(ctx) > 0 {
 		scout, scoutIsFullReady := candidateScout(ctx, parts, readyPods, readyPodList, k)
 		scouted = len(scout)
 		// Run the caller's scout filter (e.g. cap-aware pod blacklist) before
@@ -234,21 +244,30 @@ func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router
 			}
 		}
 		var counts scoutCounts
-		scout, excluded = excludeInflightSaturated(ctx, c, scout, &counts)
+		if eligible := excludeInflightSaturated(ctx, c, scout, &counts); len(eligible) > 0 {
+			excluded = len(scout) - len(eligible)
+			scout, randomPool = eligible, eligible
+		}
 		var scoutPodList types.PodList
 		if scoutIsFullReady && excludedByFilter == 0 && excluded == 0 {
 			scoutPodList = readyPodList
 		}
 		if estimates, ok := candidateEstimates(ctx, parts, scout, scoutPodList, &counts); ok {
 			path = candidatePathRanked
-			ranked = candidateRankedSlots(k)
+			ranked = min(candidateRankedSlots(k), len(scout))
 			for _, i := range bestIndices(estimates, ranked) {
 				picked[scout[i]] = struct{}{}
 				candidates = append(candidates, scout[i])
 			}
 		}
 	}
-	sampleCandidates(readyPods, k, picked, &candidates)
+	// Reuse the bounded scout without another count read. If fewer than K
+	// pods appear available, fill the remaining slots from the fleet so
+	// stale estimates cannot prevent the authoritative admission check.
+	sampleCandidates(randomPool, k, picked, &candidates)
+	if len(candidates) < k {
+		sampleCandidates(readyPods, k, picked, &candidates)
+	}
 	if countDecision {
 		recordCandidateSelection(ctx.Model, path)
 	}
@@ -275,26 +294,24 @@ func inflightCap(ctx *types.RoutingContext) int64 {
 // 429. The read is this gateway's process memory (ApproxRunningRequestsProvider), never Redis, and
 // it is bounded by len(scout), so the stage stays O(K) even at a large fleet size.
 //
-// Two conditions keep it soft. When the cache does not implement the provider, or returns an empty
-// map, nothing is excluded. When every scouted pod is at the cap, the whole scout set is returned
-// unchanged: the Redis filter still owns the final decision, and this check must never turn a
-// recoverable ranking into a hard failure. It returns the kept pods and how many it dropped.
-func excludeInflightSaturated(ctx *types.RoutingContext, c cache.Cache, scout []*v1.Pod, counts *scoutCounts) ([]*v1.Pod, int) {
+// Return an empty slice when no counts are available or every pod looks saturated.
+// The caller keeps the original scout and lets the exact filter decide.
+func excludeInflightSaturated(ctx *types.RoutingContext, c cache.Cache, scout []*v1.Pod, counts *scoutCounts) []*v1.Pod {
 	limit := inflightCap(ctx)
 	if limit <= 0 || c == nil || len(scout) == 0 {
-		return scout, 0
+		return nil
 	}
 	// Read only counts here. Resolving metrics for the whole scout would
 	// waste a lookup for every excluded pod and force a second resolution
 	// for the shorter list the scorers receive.
 	provider, ok := c.(cache.ApproxRunningRequestsProvider)
 	if !ok {
-		return scout, 0
+		return nil
 	}
 	running := provider.GetPodsRunningRequestsApprox(scout)
 	counts.remember(c, running)
 	if len(running) == 0 {
-		return scout, 0
+		return nil
 	}
 	kept := make([]*v1.Pod, 0, len(scout))
 	for _, pod := range scout {
@@ -303,14 +320,12 @@ func excludeInflightSaturated(ctx *types.RoutingContext, c cache.Cache, scout []
 		}
 		kept = append(kept, pod)
 	}
-	if len(kept) == 0 {
-		return scout, 0
-	}
-	return kept, len(scout) - len(kept)
+	return kept
 }
 
 // weightedScorer is one strategy of the router and its weight in the blend.
 type weightedScorer struct {
+	signal string // Built-in strategy in a load-balance pair, empty for other scorers.
 	scorer types.PodScorer
 	weight float64
 }
@@ -322,7 +337,11 @@ func candidateParts(router types.Router) []weightedScorer {
 		parts := make([]weightedScorer, 0, len(m.config.Items))
 		for _, item := range m.config.Items {
 			if scorer, ok := m.scorers[item.Name]; ok && item.Coefficient > 0 {
-				parts = append(parts, weightedScorer{scorer: scorer, weight: float64(item.Coefficient)})
+				part := weightedScorer{scorer: scorer, weight: float64(item.Coefficient)}
+				if m.config.loadPair() {
+					part.signal = item.Name
+				}
+				parts = append(parts, part)
 			}
 		}
 		return parts
@@ -383,6 +402,7 @@ var scoutBuffers sync.Pool
 
 func acquireScoutBuffer(n int) *routeutil.ScoutBuffer {
 	if b, ok := scoutBuffers.Get().(*routeutil.ScoutBuffer); ok && cap(b.Running) >= n {
+		b.CriticalKV = b.CriticalKV[:0]
 		b.Running = b.Running[:n]
 		b.Scores = b.Scores[:n]
 		b.Scored = b.Scored[:n]
@@ -501,6 +521,8 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 	if podList == nil {
 		podList = &utils.PodArray{Pods: pods}
 	}
+	var bounds types.ScoutScoreBounds
+	slot := ctx.ScoutBounds()
 	var blended []float64
 	for _, part := range parts {
 		estimator, ok := part.scorer.(types.CandidateScorer)
@@ -522,8 +544,32 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 		if counts.buffer != nil {
 			scratch = counts.buffer.Scratch
 		}
-		for i, norm := range routeutil.NormalizeScoresInto(scratch, scores, scored, estimator.Polarity()) {
+		switch part.signal {
+		case string(RouterPrefixCache):
+			scratch = prefixFractions(scratch, scores, scored)
+		case string(RouterLoadBalance):
+			scratch = routeutil.NormalizeAndCapture(scratch, scores, scored, estimator.Polarity(), &bounds.Load)
+		case string(RouterLeastRequest), string(RouterLeastRequestTopK):
+			scratch = routeutil.NormalizeAndCapture(scratch, scores, scored, estimator.Polarity(), &bounds.Requests)
+		default:
+			scratch = routeutil.NormalizeScoresInto(scratch, scores, scored, estimator.Polarity())
+		}
+		for i, norm := range scratch {
 			blended[i] += norm * share
+		}
+	}
+	if slot != nil && bounds != (types.ScoutScoreBounds{}) {
+		slot.Store(&bounds)
+	}
+	// Rank confirmed critical pods behind other candidates even if a
+	// prefix or low request count would otherwise put them first. Keep
+	// the random half for exploration. The gate checks fresh data again.
+	if blended != nil && counts.buffer != nil && parts[0].signal != "" {
+		critical := counts.buffer.CriticalKV
+		if len(critical) < len(blended) {
+			for _, i := range critical {
+				blended[i] = -1
+			}
 		}
 	}
 	return blended, blended != nil

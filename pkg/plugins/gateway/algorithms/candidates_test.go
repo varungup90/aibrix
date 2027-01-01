@@ -28,10 +28,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/configprofiles"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	ix "github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
 	v1 "k8s.io/api/core/v1"
 )
 
@@ -405,12 +407,42 @@ func TestSelectCandidates_ExcludesPodsAtInflightCapBeforeRanking(t *testing.T) {
 	require.Len(t, got, k)
 	assert.Equal(t, []*v1.Pod{pods[195], pods[194], pods[193], pods[192]}, got[:ranked],
 		"the ranked slots skip the pods at the cap and go to the best pods below it")
-	for _, pod := range got[:ranked] {
+	for _, pod := range got {
 		assert.NotContains(t, atCap, pod)
 	}
 	require.Len(t, c.approxSizes, 1, "one in-memory read per stage")
 	assert.LessOrEqual(t, c.approxSizes[0], 4*k+k, "the read covers the scout only")
 	assert.Less(t, c.approxSizes[0], len(pods), "the read is smaller than the fleet")
+}
+
+// Even when the scout has fewer than K free pods, keep every free one
+// before filling from the fleet for the authoritative capacity check.
+func TestSelectCandidates_RandomSlotsPreferInflightCapacity(t *testing.T) {
+	const k = 8
+	pods := candidatePods(32)
+	for _, free := range []int{3, 6, k, 12} {
+		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
+			c := &countingCache{approx: make(map[string]int64)}
+			for _, pod := range pods[free:] {
+				c.approx[utils.GeneratePodKey(pod.Namespace, pod.Name)] = 4
+			}
+			// Missing counts are eligible. Exercise both a mixed sample and
+			// an entirely random sample with the same capacity snapshot.
+			for strategy, router := range map[string]types.Router{
+				"load-balance": scoreByIndex(pods, types.PolarityMost),
+				"random":       plainRouter{},
+			} {
+				ctx := candidateCtx(t, strategy)
+				ctx.ConfigProfile = &types.ResolvedConfigProfile{RequestsInflight: 4}
+				got := selectCandidates(ctx, c, router, pods, k)
+				require.Len(t, got, k)
+				requireDistinctSubset(t, got, pods)
+				requireDistinctSubset(t, got[:min(k, free)], pods[:free])
+			}
+			assert.Equal(t, []int{len(pods), len(pods)}, c.approxSizes)
+			assert.Zero(t, c.exactReads)
+		})
+	}
 }
 
 // When every scouted pod looks saturated, the stage keeps the scout and still returns K pods.
@@ -983,4 +1015,50 @@ func TestScoutCountsKeepsCacheSourcesSeparate(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, c.approx, got)
 	}
+}
+
+// Changing the random half must not change the relative load of the two
+// prefix holders when the scout has already seen the whole fleet.
+func TestCandidatePrefixScale(t *testing.T) {
+	pods := candidatePods(256)
+	data := make(map[string]map[string]metrics.MetricValue)
+	for _, pod := range pods {
+		data[pod.Name] = lbPodMetrics(4, 0, .2)
+	}
+	for i, n := range []float64{6, 2, 9} {
+		data[pods[i].Name] = lbPodMetrics(n, 0, .2)
+	}
+	c := cache.NewWithPodsMetricsForTest(pods, "m1", data)
+	index := ix.NewPrefixHashTable()
+	rm := NewRouterManagerWithCacheAndPrefixIndexer(c, index)
+	rm.Init()
+	list := &utils.PodArray{Pods: pods}
+	tokens := make([]byte, 100*ix.BlockSize())
+	_, hashes := index.MatchPrefix(tokens, "m1", list.KeySet())
+	key := func(i int) string { return utils.GeneratePodKey(pods[i].Namespace, pods[i].Name) }
+	index.AddPrefix(hashes[:1], "m1", key(0))
+	choose := func(want *v1.Pod) {
+		ctx := candidateCtx(t, "prefix-cache:5,load-balance:4")
+		ctx.StartRunningRequestsSnapshot()
+		defer ctx.StopRunningRequestsSnapshot()
+		ResolveRoutingOverrides(ctx)
+		ctx.SetPrefixTokens(tokens)
+		router, err := rm.Select(ctx)
+		require.NoError(t, err)
+		candidates := selectCandidatesFromPodList(ctx, c, router, list, 64)
+		require.Len(t, candidates, 64)
+		require.Same(t, want, candidates[0])
+		for _, subset := range [][]*v1.Pod{pods[:2], pods[:3]} {
+			got, _, err := router.(*multiStrategyRouter).scoreAndRankSlice(ctx, &utils.PodArray{Pods: subset})
+			require.NoError(t, err)
+			require.Same(t, want, got)
+		}
+		require.NotNil(t, ctx.ScoutBounds().Load())
+		selectCandidatesFromPodList(ctx, c, router, list, 0)
+		require.Nil(t, ctx.ScoutBounds().Load(), "a pass without scouting must not inherit bounds")
+	}
+	choose(pods[1]) // A lone 1% match cannot outweigh the lighter pod.
+	index.AddPrefix(hashes, "m1", key(0))
+	index.AddPrefix(hashes[:50], "m1", key(1))
+	choose(pods[0])
 }

@@ -352,7 +352,7 @@ gateway's own running counts plus the other gateways' counts from the remote run
 the scraped metrics they already read.
 These estimates are normalized and weighted exactly as the router blends its scores, the best
 `K/2` scouted pods are kept, ties broken at random, and the other slots go to pods drawn at random
-from the whole fleet. The random half keeps lagging estimates from offering the router the same
+from the whole fleet by default. The random half keeps lagging estimates from offering the router the same
 few pods on every request, and keeps the candidates representative of the fleet for the checks
 that compare a pod with its pool (with three quarters ranked, the gate fires against hot prefix
 holders in simulation). A request's prefix holders, its least-loaded pods and the pods with
@@ -378,9 +378,10 @@ builds an eligible-prefill key set in `O(N_p)` so `MatchPrefix` can find holders
 without leaking filtered or blacklisted pods). Any other strategy, such as `vtc-basic`,
 `session-affinity`, the queue router, `external` or `slo*`, keeps every ready
 pod. It also does nothing when there are K ready pods or fewer. When a per-replica inflight cap is
-set, its saturation filter runs on the candidate set, not on every ready pod, so the capped
-deployment keeps the bounded read; if every candidate is at the cap, the request returns the usual
-429 instead of falling back to the full ready set.
+set, both ranked and random slots prefer scouted pods whose in-memory running counts are below
+the cap. Missing counts remain eligible. If fewer than K pods appear available, the gateway
+fills the remaining slots from the fleet because estimates can be stale. The exact capacity
+check still runs only on the candidates and returns 429 if all of them are at the cap.
 
 The scoring formulas are unchanged, but checks that compare a pod with the rest of its pool now
 compare it with the candidates: the load-imbalance gate's spread, `prefix-cache`'s

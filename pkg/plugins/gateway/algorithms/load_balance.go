@@ -80,8 +80,7 @@ var (
 // Score knobs, see loadBalanceScore. The defaults are the "V1" formula: running requests only
 // (queued weight 0, since the gateway's running count already includes requests queued inside the
 // engine), a quadratic KV-pressure penalty of strength 2, and a guardrail at 10% free KV that is
-// hard only when load-balance routes alone — in a multi-strategy blend it is a strong penalty,
-// not an exclusion (see the "Interaction with the rest of the gateway" section of load_balance.md).
+// applied to eligible blends before the imbalance gate (see preferKVHeadroom).
 var (
 	loadBalanceQueuedWeight    = utils.LoadEnvFloat("AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT", 0.0)
 	loadBalanceKVPressureAlpha = utils.LoadEnvFloat("AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA", 2.0)
@@ -249,7 +248,11 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 			}
 			load += queuedWeight * queued
 		}
-		kvFree := kvFreeFraction(kv.GPU(i))
+		usage, known, reason := kv.GPU(i)
+		kvFree := kvFreeFraction(usage, known, reason)
+		if buf != nil && known && kvFree < kvCriticalFree {
+			buf.CriticalKV = append(buf.CriticalKV, i)
+		}
 		if math.IsNaN(kvFree) {
 			scores[i] = math.Inf(1)
 		} else {
@@ -278,12 +281,9 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 // The penalty strength and that fraction are the environment defaults unless the request's
 // model config profile overrides them (see types.RoutingOverrides).
 //
-// That +Inf only guarantees exclusion when load-balance is the router actually selecting the pod
-// (loadBalanceRouter.Route). When load-balance is one voice in a multi-strategy blend (its default
-// mode — see appendLoadBalanceBlend), multiStrategyRouter.normalizeScoresArray treats +Inf the same
-// as "not scored" and maps it to a plain 0 for load-balance's weighted component: a strong penalty,
-// not an exclusion. Another blended strategy that scores the same pod highly (e.g. a prefix-cache
-// hit) can still win the route for it.
+// A non-finite score contributes zero to the sum. For
+// load-balance paired with least-request or prefix-cache, preferKVHeadroom
+// also checks eligibility before the gateway applies the imbalance gate.
 func loadBalanceScore(load, capacity, kvFree, kvPressureAlpha, kvCriticalFree float64) float64 {
 	if kvFree < kvCriticalFree {
 		return math.Inf(1)
@@ -673,9 +673,48 @@ func kvFreeFraction(usage float64, ok bool, reason string) float64 {
 	return math.Min(1, math.Max(0, 1-usage))
 }
 
-// ApplyLoadImbalanceGate narrows readyPods to the least-loaded subset when running-request load
-// is severely skewed (see getTargetPodListOnLoadImbalance). Returns readyPods unchanged if not
-// imbalanced.
+// preferKVHeadroom runs after admission filtering and before the hotspot
+// gate, which could otherwise reduce the set to a single KV-constrained
+// pod. Missing or stale samples are not evidence of saturation. Preserve
+// the input on a fleet-wide shortage and never mutate a shared pod list.
+func preferKVHeadroom(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod, threshold float64) []*v1.Pod {
+	if threshold <= 0 || ctx == nil {
+		return pods
+	}
+	strategy := ctx.ResolvedStrategy
+	if strategy == "" {
+		strategy = string(ctx.Algorithm)
+	}
+	cfg, err := ParseMultiRouterConfig(strategy)
+	if err != nil || !cfg.loadPair() {
+		return pods
+	}
+	kv := routeutil.NewKVReader(ctx, c, pods, time.Now(), cache.RoutingMetricStaleThreshold())
+	var kept []*v1.Pod
+	for i, pod := range pods {
+		if pod != nil {
+			usage, ok, reason := kv.GPU(i)
+			if ok && kvFreeFraction(usage, ok, reason) < threshold {
+				if kept == nil {
+					kept = make([]*v1.Pod, i, len(pods))
+					copy(kept, pods[:i])
+				}
+				continue
+			}
+		}
+		if kept != nil {
+			kept = append(kept, pod)
+		}
+	}
+	if len(kept) == 0 {
+		return pods
+	}
+	return kept
+}
+
+// ApplyLoadImbalanceGate checks KV headroom for the supported load-balance pairs,
+// then narrows the remaining pods to the least-loaded subset when running-request
+// load is severely skewed (see getTargetPodListOnLoadImbalance).
 //
 // It is exported so the gateway can apply this hotspot safeguard once, centrally, ahead of
 // whichever routing strategy a request actually resolves to — including "load-balance" itself,
@@ -691,6 +730,10 @@ func ApplyLoadImbalanceGate(ctx *types.RoutingContext, c cache.Cache, readyPods 
 	// The request's resolved overrides carry the profile's values on top of
 	// the process defaults (see ResolveRoutingOverrides).
 	lb := ctx.RoutingOverrides().LoadBalance
+	readyPods = preferKVHeadroom(ctx, c, readyPods, lb.KVCriticalFree)
+	if len(readyPods) < 2 {
+		return readyPods
+	}
 	imbalanceFactor := lb.ImbalanceFactor
 	imbalanceMinGap := lb.ImbalanceMinGap
 

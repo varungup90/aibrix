@@ -86,6 +86,15 @@ func NormalizeScores(scores []float64, scored []bool, polarity types.Polarity) [
 // NormalizeScoresInto reuses out when provided. It must have the same length
 // as scores and must not overlap the input.
 func NormalizeScoresInto(out, scores []float64, scored []bool, polarity types.Polarity) []float64 {
+	return NormalizeAndCapture(out, scores, scored, polarity, nil)
+}
+
+// NormalizeAndCapture optionally saves the post-clipping range without
+// sorting or copying the samples a second time.
+func NormalizeAndCapture(out, scores []float64, scored []bool, polarity types.Polarity, bounds *types.ScoreRange) []float64 {
+	if bounds != nil {
+		*bounds = types.ScoreRange{}
+	}
 	if out == nil {
 		out = make([]float64, len(scores))
 	}
@@ -153,6 +162,9 @@ func NormalizeScoresInto(out, scores []float64, scored []bool, polarity types.Po
 		}
 	}
 
+	if bounds != nil {
+		*bounds = types.ScoreRange{Min: minVal, Max: maxVal}
+	}
 	span := maxVal - minVal
 	for i, isScored := range scored {
 		if !isScored || !isFiniteScore(scores[i]) {
@@ -168,6 +180,34 @@ func NormalizeScoresInto(out, scores []float64, scored []bool, polarity types.Po
 		}
 	}
 
+	return out
+}
+
+// NormalizeLeastWithBounds scores fresh lower-is-better costs against the
+// scout range. A shortlist cannot shrink the range. Extend the better end
+// for new minima (including least-request jitter) instead of tying them.
+// When the scout had no spread, let the live scores supply the scale.
+func NormalizeLeastWithBounds(scores []float64, scored []bool, bounds types.ScoreRange) []float64 {
+	if bounds.Min >= bounds.Max {
+		return NormalizeScores(scores, scored, types.PolarityLeast)
+	}
+	lo, hi := bounds.Min, bounds.Max
+	best := math.Inf(1)
+	for i, v := range scores {
+		if scored[i] && isFiniteScore(v) && v < best {
+			best = v
+		}
+	}
+	if best >= hi {
+		return NormalizeScores(scores, scored, types.PolarityLeast)
+	}
+	lo = min(lo, best)
+	out := make([]float64, len(scores))
+	for i, v := range scores {
+		if scored[i] && isFiniteScore(v) && v < hi {
+			out[i] = (hi - v) / (hi - lo)
+		}
+	}
 	return out
 }
 

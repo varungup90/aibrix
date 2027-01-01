@@ -315,3 +315,15 @@ func BenchmarkNormalizeScores(b *testing.B) {
 		}
 	}
 }
+
+func TestNormalizeLeastWithBounds(t *testing.T) {
+	var bounds types.ScoreRange
+	scored := []bool{true, true, true}
+	routeutil.NormalizeAndCapture(nil, []float64{2, 6, 10}, scored, types.PolarityLeast, &bounds)
+	require.Equal(t, types.ScoreRange{Min: 2, Max: 10}, bounds)
+	require.Equal(t, []float64{1, .5, 0}, routeutil.NormalizeLeastWithBounds([]float64{2, 6, math.Inf(1)}, scored, bounds))
+	require.Equal(t, []float64{1, .8, 0}, routeutil.NormalizeLeastWithBounds([]float64{0, 2, 12}, scored, bounds))
+	for _, b := range []types.ScoreRange{{}, bounds} {
+		require.Equal(t, []float64{1, .5, 0}, routeutil.NormalizeLeastWithBounds([]float64{11, 12, 13}, scored, b))
+	}
+}
