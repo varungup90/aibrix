@@ -48,6 +48,7 @@ const (
 )
 
 func TestPrefixCacheSyncGatewayRestart(t *testing.T) {
+	t.Parallel()
 	f, warm := newSyncFixture(t)
 
 	previous := f.reader
@@ -60,6 +61,7 @@ func TestPrefixCacheSyncGatewayRestart(t *testing.T) {
 }
 
 func TestPrefixCacheSyncAllGatewaysRestart(t *testing.T) {
+	t.Parallel()
 	f, warm := newSyncFixture(t)
 
 	// Remove both local indexes before starting either replacement.
@@ -71,6 +73,7 @@ func TestPrefixCacheSyncAllGatewaysRestart(t *testing.T) {
 }
 
 func TestPrefixCacheSyncWorkerReplacement(t *testing.T) {
+	t.Parallel()
 	f, warm := newSyncFixture(t)
 
 	f.remove(warm)
@@ -93,6 +96,7 @@ func TestPrefixCacheSyncWorkerReplacement(t *testing.T) {
 }
 
 func TestPrefixCacheSyncRedisRecovery(t *testing.T) {
+	t.Parallel()
 	f, warm := newSyncFixture(t)
 
 	f.remove(f.redisPod)
@@ -108,6 +112,7 @@ func TestPrefixCacheSyncRedisRecovery(t *testing.T) {
 }
 
 func TestPrefixCacheSyncHotPrefixAfterRedisLoss(t *testing.T) {
+	t.Parallel()
 	f, warm := newSyncFixture(t)
 	f.remove(f.reader, f.redisPod)
 	f.startRedis()
