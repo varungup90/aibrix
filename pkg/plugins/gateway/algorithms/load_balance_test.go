@@ -1356,22 +1356,3 @@ func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
 		}
 	}
 }
-
-func TestLoadPairKVHeadroom(t *testing.T) {
-	a, b := makeLBPod("a", "10.0.0.1"), makeLBPod("b", "10.0.0.2")
-	pods := []*v1.Pod{a, b}
-	c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{
-		"a": lbPodMetrics(0, 0, .97), "b": lbPodMetrics(4, 0, .2),
-	})
-	for _, strategy := range []string{"prefix-cache:5,load-balance:4", "load-balance,least-request", "least-request-top-k,load-balance"} {
-		ctx := candidateCtx(t, strategy)
-		ResolveRoutingOverrides(ctx)
-		assert.Equal(t, []*v1.Pod{b}, ApplyLoadImbalanceGate(ctx, c, pods))
-		assert.Equal(t, pods, preferKVHeadroom(ctx, c, pods, 0))
-		assert.Equal(t, pods, preferKVHeadroom(ctx, &retainedKVCache{c}, pods, .1), "stale KV is not confirmed saturation")
-		assert.Same(t, a, pods[0], "do not overwrite a shared snapshot")
-	}
-	ctx := candidateCtx(t, "prefix-cache,load-balance")
-	cache.InitWithPodsModelMetrics(c, map[string]map[string]metrics.MetricValue{"b": lbPodMetrics(4, 0, .99)})
-	assert.Equal(t, pods, preferKVHeadroom(ctx, c, pods, .1), "all critical falls back to ordinary scoring")
-}

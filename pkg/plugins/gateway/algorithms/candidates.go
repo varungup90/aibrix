@@ -402,7 +402,6 @@ var scoutBuffers sync.Pool
 
 func acquireScoutBuffer(n int) *routeutil.ScoutBuffer {
 	if b, ok := scoutBuffers.Get().(*routeutil.ScoutBuffer); ok && cap(b.Running) >= n {
-		b.CriticalKV = b.CriticalKV[:0]
 		b.Running = b.Running[:n]
 		b.Scores = b.Scores[:n]
 		b.Scored = b.Scored[:n]
@@ -560,17 +559,6 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 	}
 	if slot != nil && bounds != (types.ScoutScoreBounds{}) {
 		slot.Store(&bounds)
-	}
-	// Rank confirmed critical pods behind other candidates even if a
-	// prefix or low request count would otherwise put them first. Keep
-	// the random half for exploration. The gate checks fresh data again.
-	if blended != nil && counts.buffer != nil && parts[0].signal != "" {
-		critical := counts.buffer.CriticalKV
-		if len(critical) < len(blended) {
-			for _, i := range critical {
-				blended[i] = -1
-			}
-		}
 	}
 	return blended, blended != nil
 }

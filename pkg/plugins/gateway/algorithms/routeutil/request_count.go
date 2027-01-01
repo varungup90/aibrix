@@ -35,11 +35,10 @@ import (
 // Running read-only and overwrite Scores and Scored in pod order. Scratch
 // holds capacities during scoring and normalized values afterwards.
 type ScoutBuffer struct {
-	Running    []int64
-	Scores     []float64
-	Scored     []bool
-	Scratch    []float64
-	CriticalKV []int // Indices with fresh measurements below the free KV threshold.
+	Running []int64
+	Scores  []float64
+	Scored  []bool
+	Scratch []float64
 }
 
 // SelectTargetPodWithLeastRequestCount picks, uniformly at random, one of the readyPods with
