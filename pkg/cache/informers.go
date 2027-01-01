@@ -532,6 +532,7 @@ func (c *Store) addPodLocked(pod *v1.Pod, claimMetrics map[string]*modelClaimMet
 
 	metaPod, loaded := c.metaPods.LoadOrStore(key, c.bufferPod)
 	if !loaded {
+		c.routingGeneration.Add(1)
 		c.bufferPod = nil
 		utils.RegisterPodKey(pod.Namespace, pod.Name)
 		metaPod.gatewayMetricLabelValues()
@@ -667,6 +668,7 @@ func (c *Store) deletePodLocked(podName, podNamespace string) *Pod {
 
 	metaPod, ok := c.metaPods.LoadAndDelete(key)
 	if ok {
+		c.routingGeneration.Add(1)
 		// recentlyDeletedPods keeps the object for a while: release its kept scrape now, also
 		// against a scrape of it in flight.
 		metaPod.scrapeCache.Close()

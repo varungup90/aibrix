@@ -33,9 +33,10 @@ import (
 // It shares lookups, not verdicts: each reader still applies its own freshness check to a
 // record's timestamp.
 type RoutingPods struct {
-	store   *Store
-	model   string
-	entries []routingPod
+	store      *Store
+	model      string
+	entries    []routingPod
+	generation uint64
 }
 
 type routingPod struct {
@@ -43,6 +44,25 @@ type routingPod struct {
 	key          string
 	tracked      *Pod // nil when the store does not track the pod
 	modelMetrics *utils.SyncMap[string, MetricRecord]
+}
+
+// ResolveRoutingSnapshot reuses immutable lookup metadata for a full candidate
+// list. Counters and metrics are still read on every request. A generation
+// change during resolution makes the result ineligible for reuse.
+func (c *Store) ResolveRoutingSnapshot(pods []*v1.Pod, model string) *RoutingPods {
+	m, ok := c.metaModels.Load(model)
+	if !ok {
+		return c.ResolveRoutingPods(pods, model)
+	}
+	generation := c.routingGeneration.Load()
+	prev := m.routingSnapshot.Load()
+	if prev != nil && prev.generation == generation && prev.ResolvedFor(c, pods, model) {
+		return prev
+	}
+	resolved := c.ResolveRoutingPods(pods, model)
+	resolved.generation = generation
+	m.routingSnapshot.CompareAndSwap(prev, resolved)
+	return resolved
 }
 
 // ResolveRoutingPods looks up each of pods, and its metrics for model. A nil pod gets an
@@ -114,6 +134,21 @@ func (p *RoutingPods) PodRecord(i int, metricName string) (record MetricRecord, 
 		return MetricRecord{}, false
 	}
 	return tracked.Metrics.Load(metricName)
+}
+
+// ReadRunningRequestsApprox writes one fresh count per pod into dst in pod order.
+// The caller supplies a slice of the same length as the resolved list.
+// Untracked pods have zero load, matching a missing key in RunningRequestsApprox.
+func (p *RoutingPods) ReadRunningRequestsApprox(dst []int64) {
+	reader, now := p.store.remoteRunningReader.Load(), p.store.now()
+	for i := range p.entries {
+		e := &p.entries[i]
+		if e.tracked == nil {
+			dst[i] = 0
+			continue
+		}
+		dst[i] = approxRunningRequests(reader, e.key, e.tracked, now)
+	}
 }
 
 // RunningRequestsApprox is GetPodsRunningRequestsApprox for the resolved list.

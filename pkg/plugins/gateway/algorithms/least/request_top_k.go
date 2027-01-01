@@ -173,51 +173,66 @@ func getReadySinceCounts(c cache.Cache, readyPods []*v1.Pod) map[string]int64 {
 // This runs on every routing decision, so the LatestPodReadySince check is a single atomic load
 // that skips the per-pod work once the fleet is warm.
 func applyRampAdjustment[T int | int64](c cache.Cache, now time.Time, readyPods []*v1.Pod, counts map[string]T) map[string]T {
+	if !rampActive(c, now) {
+		return counts
+	}
+	ready := getReadySinceCounts(c, readyPods)
+	if len(ready) == 0 {
+		return counts
+	}
+	key := func(i int) string {
+		pod := readyPods[i]
+		return utils.GeneratePodKey(pod.Namespace, pod.Name)
+	}
+	var adjusted map[string]T
+	applyRampPenalties(now, readyPods,
+		func(i int) int64 { return ready[key(i)] },
+		func(i int) int { return int(counts[key(i)]) },
+		func(i, count int) {
+			if adjusted == nil {
+				adjusted = make(map[string]T, len(counts))
+				for k, v := range counts {
+					adjusted[k] = v
+				}
+			}
+			adjusted[key(i)] = T(count)
+		})
+	if adjusted != nil {
+		return adjusted
+	}
+	return counts
+}
+
+func rampActive(c cache.Cache, now time.Time) bool {
 	window := leastRequestTopKRampWindow
-	if window <= 0 {
-		return counts
+	provider, ok := c.(cache.PodReadySinceProvider)
+	if window <= 0 || !ok {
+		return false
 	}
-	nowNanos := now.UnixNano()
-	if provider, ok := c.(cache.PodReadySinceProvider); ok {
-		if latest := provider.LatestPodReadySince(); latest == 0 || time.Duration(nowNanos-latest) >= window {
-			// Every pod's readySince is at least this old, so none can be ramping.
-			return counts
-		}
-	}
+	latest := provider.LatestPodReadySince()
+	return latest != 0 && time.Duration(now.UnixNano()-latest) < window
+}
 
-	readySince := getReadySinceCounts(c, readyPods)
-	if len(readySince) == 0 {
-		return counts
-	}
-
+// Both exact and candidate scoring use the same floor, decay and saturation.
+// The caller writes adjustments separately so the input counts stay read-only.
+func applyRampPenalties(now time.Time, pods []*v1.Pod, readySince func(int) int64, countAt func(int) int, set func(int, int)) {
+	window, nowNanos := leastRequestTopKRampWindow, now.UnixNano()
 	warmMin, haveWarm := 0, false
-	for _, pod := range readyPods {
-		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-		rs, tracked := readySince[podKey]
-		inRamp := tracked && rs != 0 && time.Duration(nowNanos-rs) < window
-		if inRamp {
+	for i := range pods {
+		if rs := readySince(i); rs != 0 && time.Duration(nowNanos-rs) < window {
 			continue
 		}
-		if !haveWarm || int(counts[podKey]) < warmMin {
-			warmMin, haveWarm = int(counts[podKey]), true
+		if count := countAt(i); !haveWarm || count < warmMin {
+			warmMin, haveWarm = count, true
 		}
 	}
 	if !haveWarm {
-		return counts
+		return
 	}
-
-	adjusted := make(map[string]T, len(counts))
-	for k, v := range counts {
-		adjusted[k] = v
-	}
-	for _, pod := range readyPods {
-		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-		rs, tracked := readySince[podKey]
-		if !tracked || rs == 0 {
-			continue
-		}
+	for i, pod := range pods {
+		rs := readySince(i)
 		elapsed := time.Duration(nowNanos - rs)
-		if elapsed >= window {
+		if rs == 0 || elapsed >= window {
 			continue
 		}
 		if elapsed < 0 {
@@ -230,18 +245,17 @@ func applyRampAdjustment[T int | int64](c cache.Cache, now time.Time, readyPods 
 		if roundedPenalty < float64(math.MaxInt) {
 			penalty = int(roundedPenalty)
 		}
-		count := int(adjusted[podKey])
+		count := countAt(i)
 		if penalty > 0 && count > math.MaxInt-penalty {
 			penalty = math.MaxInt - count
 		}
-		adjusted[podKey] = T(count + penalty)
+		set(i, count+penalty)
 		if penalty != 0 && klog.V(4).Enabled() {
 			klog.V(4).InfoS("least_request_top_k_ramp_penalty",
-				"target_pod", pod.Name, "real_count", counts[podKey], "effective_count", adjusted[podKey],
+				"target_pod", pod.Name, "real_count", count, "effective_count", count+penalty,
 				"penalty", penalty, "elapsed", elapsed, "warm_floor", warmMin, "ramp_window", window)
 		}
 	}
-	return adjusted
 }
 
 // eligibleLeastLoaded returns the prefix of readyPods, ranked by running-request count, that is
@@ -366,6 +380,21 @@ func (r *LeastRequestTopKRouter) CandidateScores(ctx *types.RoutingContext, read
 // CandidateScoresWithCounts reuses the scout's read-only load estimates.
 func (r *LeastRequestTopKRouter) CandidateScoresWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, approx map[string]int64) ([]float64, []bool) {
 	return r.scoreWithCounts(pods, routeutil.ResolvePods(ctx, r.cache, pods), approx)
+}
+
+// CandidateScoresIndexed applies the ramp to the scores, keeping the scout's
+// counts unchanged for other strategies.
+func (r *LeastRequestTopKRouter) CandidateScoresIndexed(_ *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, buf *routeutil.ScoutBuffer) ([]float64, []bool) {
+	scores, scored := buf.Scores, buf.Scored
+	for i, count := range buf.Running {
+		scores[i], scored[i] = float64(int(count)), true
+	}
+	if now := r.now(); rampActive(r.cache, now) {
+		applyRampPenalties(now, pods, shared.ReadySince,
+			func(i int) int { return int(buf.Running[i]) },
+			func(i, count int) { scores[i] = float64(count) })
+	}
+	return scores, scored
 }
 
 // scoreWithCounts scores pods; shared is routeutil.ResolvePods' result for them.

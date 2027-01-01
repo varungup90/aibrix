@@ -80,7 +80,15 @@ func sortedMedian(sorted []float64) float64 {
 // magnitude-sensitive scoring for cases like a genuine proportional "sweet spot" pod that isn't
 // the best on any single strategy but is consistently close to the best on all of them.
 func NormalizeScores(scores []float64, scored []bool, polarity types.Polarity) []float64 {
-	out := make([]float64, len(scores))
+	return NormalizeScoresInto(nil, scores, scored, polarity)
+}
+
+// NormalizeScoresInto reuses out when provided. It must have the same length
+// as scores and must not overlap the input.
+func NormalizeScoresInto(out, scores []float64, scored []bool, polarity types.Polarity) []float64 {
+	if out == nil {
+		out = make([]float64, len(scores))
+	}
 
 	// The output doubles as scratch until the clip bounds are known.
 	m := 0
@@ -100,6 +108,8 @@ func NormalizeScores(scores []float64, scored []bool, polarity types.Polarity) [
 		m++
 	}
 
+	// Only the packed prefix was overwritten above.
+	clear(out[m:])
 	if m == 0 {
 		return out
 	}

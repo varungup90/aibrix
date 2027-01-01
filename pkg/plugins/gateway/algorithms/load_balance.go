@@ -174,7 +174,7 @@ func (r *loadBalanceRouter) Cache() cache.Cache { return r.cache }
 func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	pods := readyPodList.All()
 	counts, err := ctx.RunningRequests(pods, r.cache.GetPodsRunningRequests)
-	scores, scored := r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, err)
+	scores, scored := r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, nil, err)
 	return scores, scored, nil
 }
 
@@ -189,21 +189,33 @@ func (r *loadBalanceRouter) CandidateScores(ctx *types.RoutingContext, readyPodL
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
-	scores, scored := r.scoreWithCounts(ctx, pods, shared, counts, nil)
+	scores, scored := r.scoreWithCounts(ctx, pods, shared, counts, nil, nil)
 	return scores, scored, nil
 }
 
 // CandidateScoresWithCounts reuses the scout's read-only load estimates.
 func (r *loadBalanceRouter) CandidateScoresWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, counts map[string]int64) ([]float64, []bool) {
-	return r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, nil)
+	return r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, nil, nil)
+}
+
+// CandidateScoresIndexed uses the scout's counts in the same order as pods.
+func (r *loadBalanceRouter) CandidateScoresIndexed(ctx *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, buf *routeutil.ScoutBuffer) ([]float64, []bool) {
+	return r.scoreWithCounts(ctx, pods, shared, nil, buf, nil)
 }
 
 // scoreWithCounts scores pods; shared is routeutil.ResolvePods' result for them.
-func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, counts map[string]int64, err error) ([]float64, []bool) {
-	scores := make([]float64, len(pods))
-	scored := make([]bool, len(pods))
+func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, counts map[string]int64, buf *routeutil.ScoutBuffer, err error) ([]float64, []bool) {
 	kv := routeutil.NewKVReaderWithPods(ctx, r.cache, pods, shared, time.Now(), cache.RoutingMetricStaleThreshold())
-	capacities := r.capacities(pods, shared)
+	var scores, capacities []float64
+	var scored []bool
+	if buf != nil {
+		scores, scored = buf.Scores, buf.Scored
+		clear(buf.Scratch)
+		capacities = r.capacitiesInto(pods, shared, buf.Scratch)
+	} else {
+		scores, scored = make([]float64, len(pods)), make([]bool, len(pods))
+		capacities = r.capacities(pods, shared)
+	}
 
 	// The request's resolved overrides carry the profile's values on top of
 	// the process defaults (see ResolveRoutingOverrides).
@@ -218,11 +230,13 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 
 	for i, pod := range pods {
 		if pod == nil {
-			scores[i] = math.Inf(1)
+			scores[i], scored[i] = math.Inf(1), false
 			continue
 		}
 		running := 0.0
-		if err == nil && counts != nil {
+		if buf != nil {
+			running = float64(buf.Running[i])
+		} else if err == nil && counts != nil {
 			running = float64(counts[kv.PodKey(i)])
 		}
 		load := running
@@ -378,7 +392,11 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 // capacityWarmingUp): its estimate covers less than one rate window, so it is not yet comparable
 // with the other pods' estimates.
 func (r *loadBalanceRouter) capacities(pods []*v1.Pod, shared *cache.RoutingPods) []float64 {
-	caps := make([]float64, len(pods))
+	return r.capacitiesInto(pods, shared, make([]float64, len(pods)))
+}
+
+// capacitiesInto expects zeroed storage for missing capacity samples.
+func (r *loadBalanceRouter) capacitiesInto(pods []*v1.Pod, shared *cache.RoutingPods, caps []float64) []float64 {
 	if r.capacityWarmingUp(pods, shared, time.Now()) {
 		for i := range caps {
 			caps[i] = 1.0

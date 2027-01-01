@@ -48,6 +48,8 @@ type Model struct {
 	// lifecycle updates (e.g. ZMQ subscriber teardown).
 	baseModel atomic.Pointer[string]
 
+	// Keep only the most recent full scout, never per-request samples.
+	routingSnapshot atomic.Pointer[RoutingPods]
 	pendingRequests int32
 }
 

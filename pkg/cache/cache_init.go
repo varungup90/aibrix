@@ -125,6 +125,8 @@ type Store struct {
 
 	// Pod related storage
 	metaPods utils.SyncMap[string, *Pod] // pod_namespace/pod_name -> *Pod
+	// A delete and re-add can replace the tracked counters even for the same pod key.
+	routingGeneration atomic.Uint64
 
 	// recentlyDeletedPods holds realtime-counter snapshots for pods just removed
 	// from metaPods, keyed the same way, so a fast re-add of the same pod key

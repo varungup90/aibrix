@@ -377,12 +377,33 @@ func candidateScout(ctx *types.RoutingContext, parts []weightedScorer, readyPods
 	return scout, false
 }
 
+// Only numeric scratch is pooled. Never retain pod or request references,
+// or oversized buffers from a custom K, between decisions.
+var scoutBuffers sync.Pool
+
+func acquireScoutBuffer(n int) *routeutil.ScoutBuffer {
+	if b, ok := scoutBuffers.Get().(*routeutil.ScoutBuffer); ok && cap(b.Running) >= n {
+		b.Running = b.Running[:n]
+		b.Scores = b.Scores[:n]
+		b.Scored = b.Scored[:n]
+		b.Scratch = b.Scratch[:n]
+		return b
+	}
+	return &routeutil.ScoutBuffer{
+		Running: make([]int64, n), Scores: make([]float64, n),
+		Scored: make([]bool, n), Scratch: make([]float64, n),
+	}
+}
+
 // scoutCounts lives for one candidate pass. The cap can only shrink the scout,
 // so its read also covers every scorer. Never publish these approximate counts
 // to the routing decision's exact running-request snapshot.
 type scoutCounts struct {
 	source cache.Cache
 	counts map[string]int64
+	full   bool
+	shared *cache.RoutingPods
+	buffer *routeutil.ScoutBuffer
 }
 
 func (s *scoutCounts) remember(c cache.Cache, counts map[string]int64) {
@@ -397,6 +418,26 @@ func (s *scoutCounts) read(ctx *types.RoutingContext, c cache.Cache, pods []*v1.
 	if s.source != nil && s.source == c {
 		return s.counts, true
 	}
+	// A cap read above still uses the keyed map because filtering may
+	// have changed the indices. Wrappers retain their own provider hooks.
+	if store, ok := c.(*cache.Store); ok && store != nil && ctx != nil {
+		if s.full {
+			lookup := ctx.PodLookup()
+			s.shared = store.ResolveRoutingSnapshot(pods, ctx.Model)
+			if lookup != nil {
+				lookup.Store(s.shared)
+			}
+		} else {
+			s.shared = routeutil.ResolvePods(ctx, c, pods)
+		}
+		s.source, s.counts = c, nil
+		if s.buffer == nil {
+			s.buffer = acquireScoutBuffer(len(pods))
+		}
+		s.shared.ReadRunningRequestsApprox(s.buffer.Running)
+		return nil, true
+	}
+	s.source, s.shared = nil, nil
 	counts, _, ok := routeutil.ApproxRunningRequests(ctx, c, pods)
 	if ok {
 		s.remember(c, counts)
@@ -407,6 +448,7 @@ func (s *scoutCounts) read(ctx *types.RoutingContext, c cache.Cache, pods []*v1.
 type loadEstimator interface {
 	Cache() cache.Cache
 	CandidateScoresWithCounts(*types.RoutingContext, []*v1.Pod, map[string]int64) ([]float64, []bool)
+	CandidateScoresIndexed(*types.RoutingContext, []*v1.Pod, *cache.RoutingPods, *routeutil.ScoutBuffer) ([]float64, []bool)
 }
 
 func (s *scoutCounts) estimate(ctx *types.RoutingContext, estimator types.CandidateScorer, list types.PodList) ([]float64, []bool, error) {
@@ -426,6 +468,10 @@ func (s *scoutCounts) estimate(ctx *types.RoutingContext, estimator types.Candid
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
+	if s.shared != nil {
+		scores, scored := load.CandidateScoresIndexed(ctx, pods, s.shared, s.buffer)
+		return scores, scored, nil
+	}
 	scores, scored := load.CandidateScoresWithCounts(ctx, pods, counts)
 	return scores, scored, nil
 }
@@ -444,6 +490,14 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 	if total <= 0 {
 		return nil, false
 	}
+	counts.full = podList != nil
+	defer func() {
+		// A full scout covers at most twice the random sample size.
+		if b := counts.buffer; b != nil && cap(b.Running) <= 2*candidateScoutFactor*defaultRoutingCandidateK {
+			scoutBuffers.Put(b)
+		}
+		*counts = scoutCounts{}
+	}()
 	if podList == nil {
 		podList = &utils.PodArray{Pods: pods}
 	}
@@ -464,7 +518,11 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 			blended = make([]float64, len(pods))
 		}
 		share := part.weight / total
-		for i, norm := range normalizeScores(scores, scored, estimator.Polarity()) {
+		var scratch []float64
+		if counts.buffer != nil {
+			scratch = counts.buffer.Scratch
+		}
+		for i, norm := range routeutil.NormalizeScoresInto(scratch, scores, scored, estimator.Polarity()) {
 			blended[i] += norm * share
 		}
 	}
