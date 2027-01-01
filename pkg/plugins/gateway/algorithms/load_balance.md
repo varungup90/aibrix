@@ -181,6 +181,12 @@ as full rather than producing a negative free fraction.
   this gate can still flag it as a hotspot and exclude it before `load-balance`'s own
   capacity-aware score ever gets to run. See `getTargetPodListOnLoadImbalance` in
   [load_balance.go](load_balance.go).
+- **Score scales when paired with prefix-cache, least-request or least-request-top-k.** A prefix match contributes its percentage
+  divided by 100, so a lone 1% hit receives 1% of the configured prefix weight.
+  Final scoring reads current counts and reuses the scout's clipped load and
+  request-count ranges. Better live minima extend the range. An absent or flat
+  range, or one where every live cost meets or exceeds the upper bound, falls
+  back to normalization over the remaining candidates.
 - **Multi-strategy blending: the guardrail is soft here, not hard.** `kvCritical` is a hard
   exclusion only when `load-balance` routes alone. In a blend, `ScoreAll` still returns `+Inf` for
   a critical pod, but `multiStrategyRouter.normalizeScoresArray` treats a non-finite score the
@@ -198,12 +204,6 @@ as full rather than producing a negative free fraction.
   prevent a KV-critical pod from receiving more traffic. Something that must never route to a
   KV-critical pod needs a filter ahead of scoring (comparable to `ApplyLoadImbalanceGate`), which
   does not currently exist for KV pressure.
-- **Score scales when paired with prefix-cache, least-request or least-request-top-k.** A prefix match contributes its percentage
-  divided by 100, so a lone 1% hit receives 1% of the configured prefix weight.
-  Final scoring reads current counts and reuses the scout's clipped load and
-  request-count ranges. Better live minima extend the range. An absent or flat
-  range, or one where every live cost meets or exceeds the upper bound, falls
-  back to normalization over the remaining candidates.
 - **PD disaggregation.** The PD router's decode path keeps its own request drain-rate scoring
   (`RealtimeRunningRequestsDrainRate1m`) and is unchanged.
 
